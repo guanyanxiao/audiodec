@@ -14,4 +14,4 @@
 |---|---|---|---|---|
 | F-001 | WAV | EXTENSIBLE `wValidBitsPerSample < wBitsPerSample` 时的对齐方向：`07` 第二编按 T15 写"右移对齐"，但 Microsoft WAVEFORMATEXTENSIBLE 规定样本为 **MSB 对齐（左对齐）**，低 `bits-valid_bits` 位补零，容器值本身即满量程，再右移会使输出衰减 `2^(bits-valid_bits)` 倍（20-in-32 会直接静音）。M1 实现按 MSB 对齐处理，不做右移，`valid_bits` 仍原样上报给调用方。 | T15 | 2026-12-16 |
 
-> 记账说明：F-001 与 `07` 现行文字不一致，按 `09` 的 append-only 纪律，需在 09 追加一条 C-26 裁定；在 C-26 落定前，本表结论即为实现依据。
+> 记账说明：F-001 已由 **09 C-26** 正式裁定（2026-12-16），`07` 已同步为 v1.4（撤销右移）；本行保留作追溯记录。

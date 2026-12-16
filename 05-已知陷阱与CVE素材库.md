@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.2
+**版本**：v1.3
 **生效日期**：2026-12-16
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -103,6 +103,7 @@
   `KSDATAFORMAT_SUBTYPE_PCM {00000001-0000-0010-8000-00AA00389B71}`、
   `..._IEEE_FLOAT {00000003-...}` 精确比对；不匹配 → `Unsupported`（不得按 PCM 硬解）。
 - 同时校验 `cbSize >= 22`、`wValidBitsPerSample <= wBitsPerSample`、`dwChannelMask` 位数与 `nChannels` 一致（T37）。
+- **T15-B（2026-12-16 追加，裁定 09 C-26）**：`wValidBitsPerSample < wBitsPerSample` 时**不得右移对齐**。WAV 的样本在容器内 MSB 左对齐、低位补零，容器值本身即满量程；右移 `bits − valid_bits` 会让 24-in-32 / 20-in-32 母带文件幅度衰减到接近静音且不报错。`valid_bits` 只作上报，不参与换算。
 
 ### T16 WAV 浮点被当整数截断 `[I]`
 - 必守：`wFormatTag==3`（或 EXTENSIBLE float GUID）走浮点路径；`bits 32/64` 分别 f32/f64；`read_i16` 按 02 第五编换算（乘 32768 + clamp），禁止把 float 位模式当 i32 用。
@@ -274,6 +275,7 @@
 | v1.0 | 2026-12-16 | — | T1-T28 初版 | — |
 | v1.1 | 2026-12-16 | 全文 | 引入证据分级 `[V]/[I]/[U]`；**推翻 T20/T21**（帧头 code=0 是继承而非错误）；新增 T29-T38；原 8 条无法核实的 CVE/issue 降级 `[U]` 并保留行为；新增已核实 CVE 表（14 条 + 2 条间接）；新增 FLAC CRC 策略（T31/C-25） | C-09 C-12 C-19 C-25 |
 | v1.2 | 2026-12-16 | T5 | seek 误差上界区分"MP3 帧"与"采样帧"，补 MPEG-2/2.5 的 576 采样帧 | 外部审阅 P1 |
+| v1.3 | 2026-12-16 | T15 | 追加 T15-B：EXTENSIBLE `valid_bits < bits` 不得右移（MSB 左对齐，容器即满量程）；`valid_bits` 仅上报 | **09 C-26**（M1 实现期发现） |
 
 ---
 
