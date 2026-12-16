@@ -1,0 +1,36 @@
+name: fuzz
+
+# M1 出口要求：fuzz ≥1 CPU 小时无 crash（00 第五编、04 第八编）。
+# 本机（Windows GNU）无法链接 libFuzzer，故由 Linux nightly 承担；夜间跑 + 手动触发。
+on:
+  schedule:
+    - cron: "0 18 * * *" # 每日 02:00 CST
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "运行秒数（默认 3600 = 1 CPU 小时）"
+        required: false
+        default: "3600"
+
+jobs:
+  wav_decode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run wav_decode
+        run: |
+          SECS="${{ github.event.inputs.seconds }}"
+          SECS="${SECS:-3600}"
+          cd fuzz
+          cargo fuzz run wav_decode -- -max_total_time="$SECS" -rss_limit_mb=1024
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

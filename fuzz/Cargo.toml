@@ -1,0 +1,31 @@
+# cargo-fuzz 目标（04 第八编：M1 出口要求 fuzz ≥1 CPU 小时无 crash）
+#
+# 运行：cargo +nightly fuzz run wav_decode -- -max_total_time=3600
+# 记账：把本次运行秒数追加到 fuzz/fuzz_budget.tsv（04 第八编口径）。
+#
+# 注意：本机当前只有 stable-x86_64-pc-windows-gnu，libFuzzer 需 nightly
+# （Windows 上还需 MSVC 链接器）；因此该目标由 CI 的 Linux 夜间任务执行，
+# 本地以 audiodec-core/tests/fuzz_smoke.rs 的确定性变异做快速回归。
+
+[package]
+name = "audiodec-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+audiodec-core = { path = "../audiodec-core" }
+
+[[bin]]
+name = "wav_decode"
+path = "fuzz_targets/wav_decode.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

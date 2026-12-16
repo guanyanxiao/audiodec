@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-当前状态：**M0 已完成（2026-12-16 立项冻结，tag `docs-v1.4-signed`）**。解码逻辑尚未开始，按 `docs/00` 第五编的里程碑推进。
+当前状态：**M1 实现完成，待 fuzz 门禁后打 `v0.1.0-skeleton`**（2026-12-16）。已落地：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件；本地门禁（fmt / clippy / build / test / doc / no_std）全绿。剩余出口条件：libFuzzer ≥1 CPU 小时（本机 Windows GNU 无法链接 libFuzzer，由 `.github/workflows/fuzz.yml` 夜间任务承担，账本见 `fuzz/fuzz_budget.tsv`）。M0 立项冻结见 tag `docs-v1.4-signed`。
 
 ## 支持的格式（1.0 目标）
 
