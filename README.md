@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-当前状态：**M1 实现完成，待 fuzz 门禁后打 `v0.1.0-skeleton`**（2026-12-16）。已落地：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件；本地门禁（fmt / clippy / build / test / doc / no_std）全绿。剩余出口条件：libFuzzer ≥1 CPU 小时（本机 Windows GNU 无法链接 libFuzzer，由 `.github/workflows/fuzz.yml` 夜间任务承担，账本见 `fuzz/fuzz_budget.tsv`）。M0 立项冻结见 tag `docs-v1.4-signed`。
+当前状态：**M1 完成，已打 `v0.1.0-skeleton`**（2026-12-16）。已落地：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件；本地门禁（fmt / clippy / build / test 35 项 / doc / no_std）全绿。出口条件中的 libFuzzer ≥1 CPU 小时已满足：Linux nightly 上 `wav_decode` 累计 **3620 CPU 秒**（4 进程并行分段）零 crash，最终覆盖 338 edges / ≥1076 features、执行约 1.8×10⁷ 次，账本见 `fuzz/fuzz_budget.tsv`，种子语料见 `fuzz/seeds/wav_decode`。本机 Windows GNU 无法链接 libFuzzer，日常由 `.github/workflows/fuzz.yml` 夜间复跑。M0 立项冻结见 tag `docs-v1.4-signed`。
 
 ## 支持的格式（1.0 目标）
 
@@ -59,7 +59,7 @@ cargo test --workspace
 | 06 | 06-格式规范参考与检索指引 | 规范入口、各格式分歧点 |
 | 07 | 07-格式正向实现规则 | 四格式正向流程 + 自查清单 |
 | 08 | 08-AI角色扮演与协作规程 | 角色、权限阶梯、交付契约 |
-| 09 | 09-规范冲突裁定书 | C-01..C-25 冲突与裁定 |
+| 09 | 09-规范冲突裁定书 | C-01..C-26 冲突与裁定 |
 
 ## 许可
 

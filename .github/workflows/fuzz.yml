@@ -26,7 +26,9 @@ jobs:
           SECS="${{ github.event.inputs.seconds }}"
           SECS="${SECS:-3600}"
           cd fuzz
-          cargo fuzz run wav_decode -- -max_total_time="$SECS" -rss_limit_mb=1024
+          mkdir -p corpus/wav_decode
+          cp -n seeds/wav_decode/*.wav corpus/wav_decode/
+          cargo fuzz run wav_decode -- -max_total_time="$SECS" -rss_limit_mb=1024 -print_final_stats=1
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4
