@@ -15,4 +15,17 @@
 
 extern crate alloc;
 
-// L1 数据源 / L2 比特流 / L3 解码器 / L4 适配 / L5 探测，按 M1 顺序逐个落地（docs/00 第五编）。
+pub mod bitstream;
+pub mod convert;
+pub mod decoders;
+pub mod error;
+pub mod format;
+pub mod probe;
+pub mod source;
+
+pub use decoders::wav::WavDecoder;
+pub use decoders::Decoder;
+pub use error::{DecodeError, SourceError};
+pub use format::{DecoderState, PcmFormat, SampleFormat};
+pub use probe::{probe, Format};
+pub use source::{AudioSource, BytesSource, SeekFrom, StreamSource};

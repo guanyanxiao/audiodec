@@ -1,0 +1,86 @@
+//! 错误类型（01 第六编、04 第六编）。
+//!
+//! 错误分级必须可区分：`InvalidData`（码流错）/ `LimitExceeded`（我方预算拒绝）/
+//! `Unsupported`（能力外），见 07 U8。
+
+/// 数据源层错误（L1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceError {
+    /// 底层读写失败。
+    Io,
+    /// 源不支持该操作（典型：不可 seek 的流）。
+    Unsupported,
+    /// 定位越界。
+    InvalidPos,
+    /// 分配失败。
+    OutOfMemory,
+    /// 触达我方预算上限。
+    LimitExceeded,
+}
+
+impl SourceError {
+    /// 稳定标识，供错误串使用；不得本地化。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Io => "io",
+            Self::Unsupported => "unsupported",
+            Self::InvalidPos => "invalid_pos",
+            Self::OutOfMemory => "out_of_memory",
+            Self::LimitExceeded => "limit_exceeded",
+        }
+    }
+}
+
+/// 解码层错误（L4 及以上）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    /// 底层读写失败。
+    Io,
+    /// 格式或特性不支持。
+    Unsupported,
+    /// 码流损坏或不自洽。
+    InvalidData,
+    /// 参数非法（容量不足一帧、定位参数越界等）。
+    InvalidArg,
+    /// 分配失败。
+    OutOfMemory,
+    /// 触达资源/迭代上限（防御性拒绝）。
+    LimitExceeded,
+    /// 未 open。
+    NotOpen,
+    /// 内部错误或已 poisoned。
+    Internal,
+}
+
+impl From<SourceError> for DecodeError {
+    fn from(err: SourceError) -> Self {
+        DecodeError::from_source(err)
+    }
+}
+
+impl DecodeError {
+    /// 稳定标识，供 C ABI 错误串使用；不得本地化。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Io => "io",
+            Self::Unsupported => "unsupported",
+            Self::InvalidData => "invalid_data",
+            Self::InvalidArg => "invalid_arg",
+            Self::OutOfMemory => "out_of_memory",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::NotOpen => "not_open",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// 由数据源错误映射，保留"能力外 / 预算拒绝 / 其余"的区分（07 U8）。
+    pub const fn from_source(err: SourceError) -> Self {
+        match err {
+            SourceError::Io => Self::Io,
+            SourceError::Unsupported => Self::Unsupported,
+            SourceError::InvalidPos => Self::InvalidArg,
+            SourceError::OutOfMemory => Self::OutOfMemory,
+            SourceError::LimitExceeded => Self::LimitExceeded,
+        }
+    }
+}
