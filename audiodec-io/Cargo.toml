@@ -8,4 +8,5 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# M0 空壳期尚未引用，cargo 会提示 unused_dependencies —— 属预期，M1 落地数据源时使用，勿删（02 第三编）
 audiodec-core = { path = "../audiodec-core" }

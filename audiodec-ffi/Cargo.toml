@@ -11,5 +11,6 @@ repository.workspace = true
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
+# M0 空壳期尚未引用，cargo 会提示 unused_dependencies —— 属预期，M1 落地 ABI 时使用，勿删（02 第三编）
 audiodec-core = { path = "../audiodec-core" }
 audiodec-io = { path = "../audiodec-io" }
