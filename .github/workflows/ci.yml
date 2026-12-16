@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-build-test:
+    name: fmt / clippy / build / test / doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: build (release)
+        run: cargo build --workspace --release
+      - name: test
+        run: cargo test --workspace
+      - name: doc
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # docs/04 第八编：audiodec-core 必须能在无 std 目标上编译
+  nostd:
+    name: no_std cross-build (audiodec-core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+      - run: cargo build -p audiodec-core --target thumbv7em-none-eabihf
+
+# 待 M2/M3 接入（当前无解码代码，先不建红门禁）：
+#   - fuzz 短跑（每 target 2 CPU 分钟，docs/03 8.2）
+#   - 基准回归（吞吐 -15% / 常驻 +20%，docs/03 7.2）
+#   - read_* 零分配断言（计数分配器）
+#   - abi_check：nm 导出符号 ↔ include/audio_decoder.h

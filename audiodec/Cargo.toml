@@ -1,0 +1,12 @@
+[package]
+name = "audiodec"
+description = "audiodec 门面：面向纯 Rust 使用者的统一入口"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+audiodec-core = { path = "../audiodec-core" }
+audiodec-io = { path = "../audiodec-io" }

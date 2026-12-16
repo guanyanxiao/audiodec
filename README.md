@@ -1,0 +1,68 @@
+# audiodec
+
+纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
+
+当前状态：**M0（立项冻结 + 工作区骨架）**。解码逻辑尚未开始，按 `docs/00` 第五编的里程碑推进。
+
+## 支持的格式（1.0 目标）
+
+| 格式 | 语法 | 级别 | 明确排除 |
+|---|---|---|---|
+| WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE | 完整 | RF64/BW64、RIFX、ALaw/µLaw、ADPCM、MP3-in-WAV |
+| FLAC | 原生 FLAC（RFC 9639） | 完整 | Ogg-FLAC、bps > 32 |
+| MP3 | MPEG-1/2/2.5 **Layer III** | 完整（帧对齐 seek） | Layer I/II、free-format 码率 |
+| AAC | ADTS / ADIF，**LC profile** | 受限 | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装 |
+
+## 已知限制（必须提前知道）
+
+- **不做整流校验**：不解 STREAMINFO 的 MD5（需两遍解码，与流式/内存预算冲突）。
+- **不做位深以外的音频处理**：不重采样、不改声道。位深/样本类型转换只经 `read_i16` / `read_i32` / `read_f32` 三条固定规则，`get_pcm_format()` 报的是**源原生格式**。
+- **位置单位统一为采样帧**：`seek`/`get_position`/`get_total_frames` 都是"帧"，`read_*` 返回交织样本元素数（声道数的整数倍）。
+- **有损格式的 seek 是帧对齐近似值**：MP3 在 44.1kHz 下误差 ≤1152 帧（≈26.1ms）；返回值是实际落点，不会越过请求位置。
+- **HE-AAC 是被拒绝的**，且由于 SBR 是隐式信号，可能在解码开头若干帧后才返回 `UNSUPPORTED`——这是预期行为，不是崩溃。
+- **FLAC 的大块 × 多声道组合会被拒绝**：`blocksize × channels` 超出预算表时 `open()` 返回 `UNSUPPORTED`，不静默降级。
+- **不提供一次性解完全曲的接口**：请用循环 `read_*` + 固定缓冲。
+
+## 集成约束
+
+- cdylib 以 `panic = "unwind"` 编译，每个 C 入口 `catch_unwind`；捕获后实例进入 poisoned 状态（除 `close`/`free` 外全部返回 `INTERNAL`）。
+- 解码器**非线程安全**，同一实例禁止并发调用。
+- C ABI 中 `buffer_capacity_elems` 是**元素个数**，不是字节数。
+
+## 构建
+
+需要 Rust stable（MSRV 在 1.0 冻结时写死）。当前仓库只含骨架，CI 会跑 `fmt` / `clippy` / `build` / `test` / `doc` 以及 `no_std` 交叉编译。
+
+```sh
+cargo build --workspace --release
+cargo test --workspace
+```
+
+## 法律声明
+
+- 本库对 MP3、AAC 的支持**仅用于互操作与研究目的，不附带任何专利授权**。使用者需自行评估所在司法辖区的专利许可义务。
+- 不内置 DRM，不绕过加密。
+- 开发遵循 clean-room 纪律：参考格式规范与公开漏洞报告，**不复制** GPL/LGPL 实现的源码。
+
+## 文档
+
+立项与实现规范全部在根目录，按序号阅读（`docs/00` 第七编给了效力顺序与推荐阅读路径）：
+
+| 编号 | 文件 | 作用 |
+|---|---|---|
+| 00 | 00-立项总纲与文档地图 | 范围、支持矩阵、单位口径、里程碑 |
+| 01 | 01-项目宪法 | 铁律、T1-T38 陷阱索引 |
+| 02 | 02-架构与接口规范 | 分层、`AudioSource`、状态机、C ABI |
+| 03 | 03-性能与内存规范 | 内存三账本、热路径禁令、fuzz 门禁 |
+| 04 | 04-AI施工规范 | 检索证据制、改动纪律、CI 门禁 |
+| 05 | 05-已知陷阱与CVE素材库 | T1-T38 详述、已核实 CVE 表 |
+| 06 | 06-格式规范参考与检索指引 | 规范入口、各格式分歧点 |
+| 07 | 07-格式正向实现规则 | 四格式正向流程 + 自查清单 |
+| 08 | 08-AI角色扮演与协作规程 | 角色、权限阶梯、交付契约 |
+| 09 | 09-规范冲突裁定书 | C-01..C-25 冲突与裁定 |
+
+## 许可
+
+保留所有权利，未授予使用许可。
+
+Copyright (c) 2026 GYX · guanyanxiao@outlook.com
