@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.5
+**版本**：v1.6
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -249,7 +249,15 @@
 
 ---
 
-## 第八编 新增陷阱登记流程
+## 第八编 新增陷阱登记流程（含多源交叉，09 C-32）
+
+1. **先定来源级别**：规范原文 ＞ 三条独立血缘实现一致 ＞ 单一实现；同源 fork 不重复计数。
+2. **差异先定位到字段级**：写清谁放宽/谁收紧、放宽的界在哪、会造成越界写还是静默错误输出，再裁定。
+3. **默认取严格侧**；只有当严格侧会判死合法主流码流（需实测样本）才取宽松侧并登记豁免。
+4. **闭源公告只作旁证** `[I]`，不得作为字段语义依据。
+5. 以上结论同时写入 09 对应条目；本条目的证据行须列出全部来源与"不一致项"，禁止只写支持自己的那一家。
+
+
 
 1. 发现 → 按第六编格式写证据（`[V]/[I]/[U]` + URL + 摘录 + 日期）。
 2. 分配编号（接续当前最大值，当前 T38）。
@@ -337,23 +345,36 @@
 ### T51 `section_data()` 段长字段位宽分档且带 escape `[V]`
 - 现象：按"码本 4 位 + 段长 4 位"固定读；真实帧第一组看着还能对齐，第二组起整段错位，表现为中途冒出 `codebook==12`（保留值）或段长越界。
 - 必守：码本 4 位；段长按窗口类型取宽——**长窗 5 位、八短窗 3 位**；读到全 1（31 / 7）是 escape，需继续读同宽增量并累加，直到增量不是全 1；`sect_len==0` 直接判错；`k+sect_len > max_sfb` 判错；`codebook==12` 判错。
-- 证据：FFmpeg `libavcodec/aac/aacdec.c` `decode_band_types()`（`bits = EIGHT_SHORT ? 3 : 5`、`do/while (sect_len_incr == (1<<bits)-1)`、`sect_end > max_sfb` 报错、`sect_band_type == 12` 报错）；FAAD2 2.11.4 `syntax.c` `section_data()`（`sect_bits = 3 / 5`、`sect_esc_val`、`sect_lim` 校验）。两份独立实现语义一致。
+- 证据（三条独立血缘一致，按 09 C-32 认定）：FFmpeg `libavcodec/aac/aacdec.c` `decode_band_types()`（`bits = EIGHT_SHORT ? 3 : 5`、escape 累加、`sect_end > max_sfb` 报错、`sect_band_type == 12` 报错）；FAAD2 2.11.4 `syntax.c` `section_data()`（`sect_bits = 3 / 5`、`sect_esc_val`、`sect_lim`）；FDK-AAC `cpp/libAACdec/src/block.cpp` `CBlock_ReadSectionData()`（`nbits = IsLongBlock ? 5 : 3`、`sect_esc_val`、`BOOKSCL` 非法）。
 - 本仓落点：`ics::parse_section_data`，单测 `section_length_escape_accumulates`。
 - 关联：AAC、section_data、escape。
 
 ### T52 `ms_used` 位图长度是 窗组数 × `max_sfb` `[V]`
 - 现象：按 `max_sfb` 个位读 M/S 位图；八短窗帧从 `global_gain` 起全体错位，解出离谱的 `global_gain`（如 255）与非法段长。
 - 必守：`ms_mask_present==1` 时读 `num_window_groups × max_sfb` 个位；`==2` 表示全带 M/S、**不占位**；`==3` 保留值（见 T45）。
-- 证据：FFmpeg `aacdec.c` `decode_mid_side_stereo()`（`max_idx = num_window_groups * max_sfb`）；FAAD2 `syntax.c` 双层 `for (g...) for (sfb < max_sfb)`。
+- 证据（三源一致）：FFmpeg `aacdec.c` `decode_mid_side_stereo()`（`max_idx = num_window_groups * max_sfb`、`==2` 时 `memset` 全 1）；FAAD2 `syntax.c` 双层 `for (g...) for (sfb < max_sfb)`；FDK `stereo.cpp` `CJointStereo_Read()`（`for group < windowGroups, for band < scaleFactorBandsTransmitted`，`case 2` 置 255 不读位）。
 - 本仓落点：`parse_head` 的 `ms_used` 读取（`u128` 容纳 8×15=120 位）。
 - 关联：AAC、M/S、common_window。
 
 ### T53 `scale_factor_grouping` 的 1 表示"同组"`[V]`
 - 现象：把 1 当"另起一组"，窗组数偏大（54 → 5 组而非 4 组），连带 T52 的位数和段循环次数全错。
 - 必守：7 个位依次对应窗 0-1 … 6-7 边界，**位为 1 表示相邻两窗同组，位为 0 才另起一组**；`num_window_groups = 1 + 该 7 位的 0 的个数`。
-- 证据：FFmpeg `aacdec.c`（`if (get_bits1(gb)) group_len[last]++ else num_window_groups++`）；FAAD2 `window_grouping_info()` 同义。
+- 证据（三源一致）：FFmpeg `aacdec.c`（`if (get_bits1(gb)) group_len[last]++ else num_window_groups++`）；FAAD2 `window_grouping_info()` 同义；FDK `channelinfo.cpp`（`mask = 1 << (6 - i)`，命中则累加当前组长度，未命中才 `WindowGroups++`）。
 - 本仓落点：`IcsInfo::window_groups()`。
 - 关联：AAC、八短窗、分组。
+
+### T54 实现间分歧：段长越过 `max_sfb` 是否接受 `[V]`（已裁定取严格）
+- 现象：同一段畸形/异常码流，一家实现报错、另一家静默解出结果，容易被误判成"我方解析顺序错"。
+- 实况：FFmpeg 与 FAAD2 在 `k + sect_len > max_sfb` 时报错；FDK-AAC 只在越过 `num_swb`（长窗另限 64 条谱线、短窗限 `8*16`）时报错，末段越过 `max_sfb` 会被静默接受并写进码本表。
+- 必守：按 **09 C-32** 取严格侧——`band + len > max_sfb` 直接 `InvalidData`；不得为了"多解出几帧"放宽。
+- 证据：FFmpeg `decode_band_types()`；FAAD2 `section_data()`；FDK `CBlock_ReadSectionData()`（宽松侧原文）。
+- 关联：AAC、section_data、实现分歧。
+
+### T55 闭源解码器同类缺陷的旁证 `[I]`（不得作语义依据）
+- 现象：闭源实现（Apple CoreAudio、各厂商自带 AAC）的历史公告中，反复出现"处理恶意构造音频文件导致越界读/越界写/意外终止"。
+- 用法：只用于确认"侧信息这类长度字段必须按不可信输入对待"这一结论，**不得**用来推断任何字段语义（09 C-32 第 4 项）。
+- 本仓对应硬约束：所有长度/计数（`sect_len`、`max_sfb`、`num_window_groups`、`swb` 索引、后续 Huffman 的 `max_idx`）一律先校验后使用，禁止"先按位读、事后靠断言兜"。
+- 关联：AAC、安全、输入校验。
 
 ## 第九编 检索关键词（与 06 联动）
 
@@ -372,6 +393,7 @@
 | v1.1 | 2026-12-16 | 全文 | 引入证据分级 `[V]/[I]/[U]`；**推翻 T20/T21**（帧头 code=0 是继承而非错误）；新增 T29-T38；原 8 条无法核实的 CVE/issue 降级 `[U]` 并保留行为；新增已核实 CVE 表（14 条 + 2 条间接）；新增 FLAC CRC 策略（T31/C-25） | C-09 C-12 C-19 C-25 |
 | v1.2 | 2026-12-16 | T5 | seek 误差上界区分"MP3 帧"与"采样帧"，补 MPEG-2/2.5 的 576 采样帧 | 外部审阅 P1 |
 | v1.3 | 2026-12-16 | T15 | 追加 T15-B：EXTENSIBLE `valid_bits < bits` 不得右移（MSB 左对齐，容器即满量程）；`valid_bits` 仅上报 | **09 C-26**（M1 实现期发现） |
+| v1.6 | 2026-12-17 | 第十编（新增 T54/T55）、第八编 | T51-T53 各补第三条独立血缘来源（FDK-AAC，Fraunhofer 系）；新增 T54（段长可否越过 `max_sfb` 的实现分歧，按 09 C-32 取严格）、T55（闭源公告只作旁证，用于确立"长度字段一律先校验"）；第八编补多源交叉流程 | 09 C-32；FDK-AAC `block.cpp`/`stereo.cpp`/`channelinfo.cpp`；Apple 安全公告（`[I]`） |
 | v1.5 | 2026-12-17 | 第十编（新增 T51-T53） | 补录三处实测踩坑：段长位宽分档 + escape 累加、`ms_used` 长度=窗组×`max_sfb`、`scale_factor_grouping` 位 1 表示同组 | FFmpeg `aacdec.c` `decode_band_types()`/`decode_mid_side_stereo()`/`ics_info` 分组循环 + FAAD2 2.11.4 `syntax.c` `section_data()`/`window_grouping_info()`（两份独立实现一致） |
 | v1.4 | 2026-12-17 | 第十编（新增 T39-T50） | 补录 AAC-LC 专项 12 条：零长度 section、码本 11 escape 无上限、反量化索引越界、比例因子差分越界、PNS 噪声能量语义与溢出、`ms_mask_present==3` 保留值、common_window 重复解析、强度立体声 pos=15、短窗分组末组、多元素 rdb、ADTS 异常帧语义；每条标 `[V]/[I]` 与来源 | 外部前辈记录（FFmpeg PR #26811、FAAD2 2.11.3 ChangeLog、FFmpeg aac.c/aacdec.c）+ 09 C-30 |
 

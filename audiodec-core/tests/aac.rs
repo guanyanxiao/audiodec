@@ -371,7 +371,7 @@ fn section_data_rejects_zero_length() {
         sections(&mut bad, 6, num_swb, 1, false).err(),
         Some(DecodeError::InvalidData)
     );
-    // 段长超出 max_sfb 也必须判错：0001 00110 (len=6) → 0x13 0x00
+    // 段长超出 max_sfb 必须判错（09 C-32 分歧 D1：FDK 宽松接受，本仓取严格侧）：0001 00110 (len=6) → 0x13 0x00
     let mut over = BitReader::new(&[0x13, 0x00]);
     assert_eq!(
         sections(&mut over, 5, num_swb, 1, false).err(),
