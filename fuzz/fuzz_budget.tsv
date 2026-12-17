@@ -71,3 +71,9 @@
 2026-12-17	mp3_decode	GitHub Actions run 50037854132（4 分片 × 3601s）	14404	1,076,612 / 1,275,997 / 1,377,985 / 901,185 次执行合计 4,631,779、零 crash、零超时、零 artifact；new_units_added 合计 469
 2026-12-17	wav_decode	GitHub Actions run 50037854132	3601	31,155,027 次执行、零 crash、零超时、零 artifact；new_units_added 2,467
 2026-12-17	全项目	G4 累计快照（259200s 目标）	316932	284,523 + mp3 14,404 + flac 14,404 + wav 3,601 = 316,932/259,200（122.3%）；aac 单列 M3.5 配额，不计入 G4
+2026-12-17	aac_decode	GitHub Actions run 50059643030 shard1-4/4（8a4442c，3601s×4）	14404	298,235 / 329,857 / 491,130 / 406,351 次执行合计 1,525,573、零 crash、零超时、零 artifact；new_units_added 合计 9,145
+2026-12-17	aac_decode	合计（M3.5 配额收口）	43213	14,405 + 14,404 + 14,404 = 43,213/43,200 秒（100.03%，超 13 秒）；三轮均零 crash、零超时、零 artifact → 00 第五编 M3.5 的 12 CPU 小时门槛达成；三轮均为 workflow_dispatch，按 00 配额注手动秒数可计入时长，走“实际秒数 ≥ 43200”出口，不依赖“连续 3 夜零新覆盖”
+2026-12-17	flac_decode	GitHub Actions run 50059643030（4 分片 × 3601s）	14404	109,988 / 410,066 / 185,752 / 205,096 次执行合计 910,902、零 crash、零超时、零 artifact；new_units_added 合计 2,484；连续两轮 1 s 下限零误报
+2026-12-17	mp3_decode	GitHub Actions run 50059643030（4 分片 × 3601s）	14404	1,248,598 / 2,064,731 / 1,894,672 / 990,973 次执行合计 6,198,974、零 crash、零超时、零 artifact；new_units_added 合计 608
+2026-12-17	wav_decode	GitHub Actions run 50059643030	3601	20,602,658 次执行、零 crash、零超时、零 artifact；new_units_added 2,209
+2026-12-17	全项目	G4 累计快照（259200s 目标）	349341	316,932 + mp3 14,404 + flac 14,404 + wav 3,601 = 349,341/259,200（134.8%）；aac 单列 M3.5 配额，不计入 G4
