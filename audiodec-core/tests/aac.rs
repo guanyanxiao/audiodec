@@ -199,6 +199,7 @@ fn rejects_bad_sync_layer_and_sampling_index() {
 
 use audiodec_core::decoders::aac::adts::AdtsFrames as Frames;
 use audiodec_core::decoders::aac::bits::BitReader;
+use audiodec_core::decoders::aac::frame::{self, FrameDecoder};
 use audiodec_core::decoders::aac::huffman::{decode_sf_symbol, decode_spectral, sf_codeword};
 use audiodec_core::decoders::aac::ics::{parse_block, parse_head, ElementHead, ElementId};
 use audiodec_core::decoders::aac::ics::{
@@ -207,9 +208,9 @@ use audiodec_core::decoders::aac::ics::{
 use audiodec_core::decoders::aac::imdct::imdct;
 use audiodec_core::decoders::aac::pns::{substitute, PnsState};
 use audiodec_core::decoders::aac::scf::parse_scalefactors;
-use audiodec_core::decoders::aac::scf::NOISE_HCB;
+use audiodec_core::decoders::aac::scf::{INTENSITY_HCB, INTENSITY_HCB2, NOISE_HCB};
 use audiodec_core::decoders::aac::sfb;
-use audiodec_core::decoders::aac::stereo::apply_ms;
+use audiodec_core::decoders::aac::stereo::{apply_intensity, apply_ms};
 use audiodec_core::decoders::aac::tns::{
     apply, reflection_coef, TnsFilter, TnsInfo, MAX_TNS_FILTERS,
 };
@@ -625,6 +626,91 @@ fn real_frames_pns_band_energy_matches_gain() {
         }
     }
     assert!(checked > 0, "样本里应至少出现一个噪声带");
+}
+
+#[test]
+fn real_frames_intensity_stereo_copies_mid_band() {
+    // 05 T86：强度带（码本 14/15）右声道 = 左声道 × 符号 × 2^(-(位置)/4)，
+    // 与普通带的 2^(位置/4) 反向；M/S 生效时符号再翻一次。
+    let mut bands = 0usize;
+    for (name, buf) in real_samples() {
+        for (el, si) in all_elements(buf) {
+            let Some(ics) = el.ics else {
+                continue;
+            };
+            let Some(right_ch) = el.second.as_ref() else {
+                continue;
+            };
+            let left = el.spec.expect("ch0 谱线");
+            let mut out_r = right_ch.spec;
+            apply_intensity(
+                &left,
+                &mut out_r,
+                &ics,
+                &right_ch.sections,
+                &right_ch.scf,
+                el.ms_mask_present,
+                el.ms_used,
+                si,
+            )
+            .expect("强度立体声");
+            let offsets = sfb::offsets(si, ics.is_short()).expect("swb 表");
+            let (group_lengths, groups) = ics.group_lengths();
+            let band_base = if ics.is_short() { 128 } else { 1024 };
+            let max_sfb = usize::from(ics.max_sfb);
+            let window = 0usize;
+            for (g, &windows) in group_lengths.iter().enumerate().take(groups) {
+                for sfb_idx in 0..max_sfb {
+                    let book = right_ch.sections[g][sfb_idx];
+                    if book != INTENSITY_HCB && book != INTENSITY_HCB2 {
+                        continue;
+                    }
+                    let bit = g * max_sfb + sfb_idx;
+                    let mut want = if book == INTENSITY_HCB2 { -1.0f32 } else { 1.0 };
+                    let used = match el.ms_mask_present {
+                        0 => false,
+                        1 => el.ms_used & (1u128 << bit) != 0,
+                        _ => true,
+                    };
+                    if used {
+                        want = -want;
+                    }
+                    let sfo = i32::from(right_ch.scf.sfo[g][sfb_idx]);
+                    want *= (-((sfo + 100) as f32) / 4.0).exp2();
+                    let start = usize::from(offsets[sfb_idx]);
+                    let end = usize::from(offsets[sfb_idx + 1]);
+                    assert!(end <= band_base);
+                    for w in 0..windows {
+                        let base = if ics.is_short() {
+                            (window + w) * 128
+                        } else {
+                            0
+                        };
+                        for i in start..end {
+                            let src = left[base + i];
+                            let got = out_r[base + i];
+                            let expect = src * want;
+                            if src.abs() > 0.5 {
+                                let rel = (got - expect).abs() / expect.abs().max(1e-9);
+                                assert!(
+                                    rel < 2e-6,
+                                    "{name} 组 {g} 带 {sfb_idx} 系数 {i}：{got} vs {expect}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    got.to_bits(),
+                                    expect.to_bits(),
+                                    "{name} 零幅系数不一致"
+                                );
+                            }
+                        }
+                    }
+                    bands += 1;
+                }
+            }
+        }
+    }
+    assert!(bands > 0, "样本矩阵里应至少出现一个强度立体声带");
 }
 
 #[test]
@@ -1088,7 +1174,13 @@ fn overlap_add_reconstructs_signal_through_tdac() {
         mdct_direct::<M>(src, &mut spec);
         let mut td = vec![0.0f32; 2 * M];
         imdct(&spec, &mut td).expect("IMDCT");
-        window::apply(window::Shape::Sine, window::Shape::Sine, &mut td).expect("加窗");
+        window::apply_long(
+            WindowSequence::OnlyLong,
+            window::Shape::Sine,
+            window::Shape::Sine,
+            &mut td,
+        )
+        .expect("加窗");
         let mut out = vec![0.0f32; M];
         ov.push_long(&td, &mut out).expect("重叠相加");
         rec[f * M..f * M + M].copy_from_slice(&out);
@@ -1102,29 +1194,62 @@ fn overlap_add_reconstructs_signal_through_tdac() {
     assert!(worst < 1e-5, "TDAC 还原误差 {worst}");
 }
 
-/// `EightShort` 的 8×256 按 128 步叠加：中段两窗相加、末 128 点溢到下一帧。
+/// 八短窗整组必须落在 `[448, 1472)`，且第 1 窗左半用上一帧窗形。
 #[test]
-fn overlap_add_short_chains_eight_windows() {
-    let mut ov = window::Overlap::new();
-    let mut out = vec![0.0f32; window::FRAME_LEN];
-    let ones = vec![1.0f32; 8 * 256];
-    ov.push_short(&ones, &mut out).expect("短窗叠加");
+fn window_short_places_eight_windows_at_offset() {
+    let mut blocks = vec![0.0f32; 8 * 256];
+    blocks[..256].fill(1.0);
+    let mut buf = vec![1.0f32; 2048];
+    window::apply_short(window::Shape::Sine, window::Shape::Sine, &blocks, &mut buf)
+        .expect("八短窗加窗");
+    let sine = |i: usize| ((i as f64 + 0.5) * std::f64::consts::PI / 256.0).sin() as f32;
     assert!(
-        out[..128].iter().all(|&v| (v - 1.0).abs() < 1e-6),
-        "首 128 点只有第 1 窗"
+        buf[..window::SHORT_OFFSET].iter().all(|&v| v == 0.0),
+        "起始 448 点必须是零（整组右移 448）"
     );
     assert!(
-        out[128..].iter().all(|&v| (v - 2.0).abs() < 1e-6),
-        "中段都是两窗相加"
+        buf[window::SHORT_OFFSET + 256..].iter().all(|&v| v == 0.0),
+        "第 1 窗之后必须是零"
     );
-    let zeros = vec![0.0f32; 8 * 256];
-    ov.push_short(&zeros, &mut out).expect("短窗叠加");
-    assert!(
-        out[..128].iter().all(|&v| (v - 1.0).abs() < 1e-6),
-        "上一帧末 128 点应叠加进来"
-    );
-    assert!(
-        out[128..].iter().all(|&v| v.abs() < 1e-6),
-        "其余位置不应残留"
-    );
+    let worst = (0..128)
+        .map(|i| (buf[window::SHORT_OFFSET + i] - sine(i)).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "升起半窗应等于 sine 表，最大差 {worst}");
+    let worst = (0..128)
+        .map(|i| (buf[window::SHORT_OFFSET + 128 + i] - sine(127 - i)).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "落下半窗应等于正弦镜像，最大差 {worst}");
+}
+
+/// 整帧组装：真实立体声样本逐帧解出有限 PCM，且量级在合理范围。
+#[test]
+fn real_frames_assemble_to_finite_pcm() {
+    let buf = S_44K_192K;
+    let mut dec = FrameDecoder::new(4);
+    let mut pcm = vec![0.0f32; 2 * frame::FRAME_SAMPLES];
+    let mut frames = 0usize;
+    let mut peak = 0.0f32;
+    let mut energy = 0.0f64;
+    for (at, hdr) in AdtsFrames::new(buf).expect("起点合法") {
+        let start = at + hdr.header_len();
+        let payload = &buf[start..start + hdr.payload_len()];
+        let info = dec.decode_block(payload, &mut pcm).expect("整帧解码");
+        assert_eq!(info.channels, 2, "该样本是立体声");
+        assert_eq!(info.samples, frame::FRAME_SAMPLES);
+        for &v in pcm.iter() {
+            assert!(v.is_finite(), "第 {frames} 帧出现非有限值");
+            peak = peak.max(v.abs());
+            energy += f64::from(v) * f64::from(v);
+        }
+        frames += 1;
+        if frames == 40 {
+            break;
+        }
+    }
+    assert!(frames >= 10, "至少解出 10 帧，实际 {frames}");
+    assert!(peak > 1e-3, "峰值过小（疑似漏乘 2/M），实测 {peak}");
+    // f32 PCM 以 ±1 为满量程；对参考实现实测峰值 0.0884（05 T85）
+    assert!(peak < 0.5, "峰值过大（疑似归一化错），实测 {peak}");
+    let rms = (energy / (frames * 2 * frame::FRAME_SAMPLES) as f64).sqrt();
+    assert!(rms > 1e-3 && rms < 1.0, "RMS 不合理：{rms}");
 }

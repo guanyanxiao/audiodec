@@ -304,7 +304,12 @@ fn channel_payload(
     if br.read(1)? != 0 {
         return Err(DecodeError::Unsupported);
     }
-    let spec = super::spec::decode_spectrum(br, ics, &sections, &scf, sampling_index)?;
+    // 八短窗不允许出现脉冲工具：位已按语法读掉，这里按规范/FFmpeg 判错（05 T82）
+    if pulse.is_some() && ics.is_short() {
+        return Err(DecodeError::InvalidData);
+    }
+    let spec =
+        super::spec::decode_spectrum(br, ics, &sections, &scf, sampling_index, pulse.as_ref())?;
     Ok((sections, scf, pulse, tns, spec))
 }
 

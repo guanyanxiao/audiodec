@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍）→ IMDCT（快速算法，对定义式误差 <2e-4 通过）→ 加窗与重叠相加（TDAC 还原最坏 2.7e-7），下一步整帧组装与 PCM 对拍。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
+当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍）→ IMDCT（快速算法，对定义式误差 <2e-4 通过）→ 加窗与重叠相加（TDAC 还原最坏 2.7e-7）→ 整帧组装与 PCM 输出（含强度立体声）：5 份真实样本对拍总 SNR 135.3–136.0 dB、最大绝对差 5.96e-8，下一步 CI 双 job 门禁与 fuzz target。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
 
 FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **bit-exact**：36 个码流 × 逐字节比对 **36/36 全等**。覆盖 8/16/24 bit、1/2/6 声道、`-0`/`-5`/`-8 -e -p -l 12` 三档、blocksize 16 与 4608、带与不带 SEEKTABLE、静音/满量程交替/低幅 16 bit/白噪/正弦。
@@ -18,7 +18,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 | WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE | 完整 | RF64/BW64、RIFX、ALaw/µLaw、ADPCM、MP3-in-WAV |
 | FLAC | 原生 FLAC（RFC 9639） | 完整 | Ogg-FLAC、bps > 32 |
 | MP3 | MPEG-1/2/2.5 **Layer III** | 完整（帧对齐 seek） | Layer I/II、free-format 码率 |
-| AAC | ADTS / **LC profile**（ADIF 待核） | 探测 + ADTS 切帧，**解码待 M3.5** | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装 |
+| AAC | ADTS / **LC profile**（ADIF 待核） | 探测 + ADTS 切帧 + **LC 整帧解码**（对拍 SNR 135 dB+，fuzz/CI 门禁待建） | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装 |
 
 ## 已知限制（必须提前知道）
 
@@ -26,7 +26,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **不做位深以外的音频处理**：不重采样、不改声道。位深/样本类型转换只经 `read_i16` / `read_i32` / `read_f32` 三条固定规则，`get_pcm_format()` 报的是**源原生格式**。
 - **位置单位统一为采样帧**：`seek`/`get_position`/`get_total_frames` 都是"帧"，`read_*` 返回交织样本元素数（声道数的整数倍）。
 - **有损格式的 seek 是帧对齐近似值**：MP3 误差 ≤1 个 MP3 帧（=1152 采样帧，44.1kHz 下 ≈26.1ms；MPEG-2/2.5 为 576 采样帧，≈52.2ms）；返回值是实际落点，不会越过请求位置。
-- **AAC 目前只有容器层**：能识别 ADTS 并按 09 C-30 的语义切帧，解码器尚未实现（M3.5 进行中），`open()` 返回 `UNSUPPORTED`；ADIF 的异常语义待实测核定。M3.5 完成后 AAC-LC 的 seek 误差 ≤1024 采样帧（48kHz 下 ≈21.3ms）。HE-AAC（SBR/PS）一律拒绝。
+- **AAC 尚未接入统一入口**：ADTS 切帧与 LC 整帧解码已可用（`decoders::aac::frame::FrameDecoder` 实测对拍通过），但 `open()` 仍返回 `UNSUPPORTED`，等 CI 双 job 与 fuzz 门禁齐了再接入；ADIF 的异常语义待实测核定。M3.5 完成后 AAC-LC 的 seek 误差 ≤1024 采样帧（48kHz 下 ≈21.3ms）。HE-AAC（SBR/PS）一律拒绝。
 - **FLAC 的大块 × 多声道组合会被拒绝**：`blocksize × channels` 超出预算表时 `open()` 返回 `UNSUPPORTED`，不静默降级。
 - **FLAC 20 bit 暂无参考对拍样本**：本机可用的 `flac 1.3.3` 不接受 `--bps=20`，该位深目前由单测覆盖（样本在内部一律左对齐到 32 bit），待 `flac 1.4+` 环境补逐字节对拍。
 - **FLAC fuzz 预算**：M2 出口要求 24 CPU 小时，当前 **100829s**（已满足），逐次记录见 `fuzz/fuzz_budget.tsv`；全项目 G4 累计 262917s / 259200s（101.4%，第三批已入账）。
