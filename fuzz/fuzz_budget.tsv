@@ -65,3 +65,9 @@
 2026-12-17	flac_decode	GitHub Actions run 50025912374 shard1/3/4（adc5723）	0	作废：三片分别在 2,694 / 17,109 / 2,934 次执行时按“每次 read 按样点计预算”误报超时（107224us>100000us、40862us>38281us、39250us>38281us），非真实挂起，见 05 T91；a4bc51d 的 1 s 下限已修正，不计入配额
 2026-12-17	flac_decode	本地 ASan 复跑 a4bc51d 的三个 resync 种子（单输入）	0	39 / 41 / 116 ms，全部在 1 s 下限内；以 corpus/flac_decode 播种 60 s 冒烟 5,408 次执行、零超时、零 crash、new_units_added 109
 2026-12-17	全项目	G4 累计快照（259200s 目标）	284523	262,917 + mp3 14,404 + flac 3,601 + wav 3,601 = 284,523/259,200（109.8%）；aac 单列 M3.5 配额，不计入 G4
+2026-12-17	aac_decode	GitHub Actions run 50037854132 shard1-4/4（131c88d，3601s×4）	14404	207,988 / 187,042 / 245,168 / 373,385 次执行合计 1,013,583、零 crash、零超时、零 artifact；new_units_added 合计 10,343
+2026-12-17	aac_decode	合计（M3.5 配额进度）	28809	28,809/43,200 秒（66.7%），距 12 CPU 小时还差 14,391 秒（约 4.0 小时 = 1 轮 4 片）
+2026-12-17	flac_decode	GitHub Actions run 50037854132（4 分片 × 3601s）	14404	207,451 / 355,504 / 358,944 / 273,429 次执行合计 1,195,328、零 crash、零超时、零 artifact；new_units_added 合计 3,905；FLAC_FLOOR_US=1s 在 CI runner 上四片全过（同一 workload 上一轮三片误报），05 T91 的 1 s 标定成立
+2026-12-17	mp3_decode	GitHub Actions run 50037854132（4 分片 × 3601s）	14404	1,076,612 / 1,275,997 / 1,377,985 / 901,185 次执行合计 4,631,779、零 crash、零超时、零 artifact；new_units_added 合计 469
+2026-12-17	wav_decode	GitHub Actions run 50037854132	3601	31,155,027 次执行、零 crash、零超时、零 artifact；new_units_added 2,467
+2026-12-17	全项目	G4 累计快照（259200s 目标）	316932	284,523 + mp3 14,404 + flac 14,404 + wav 3,601 = 316,932/259,200（122.3%）；aac 单列 M3.5 配额，不计入 G4
