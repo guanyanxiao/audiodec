@@ -1,0 +1,330 @@
+//! 帧层：MPEG-1/2/2.5 Layer III 帧头、ID3v2、Xing/Info/VBRI 与 LAME 标签。
+
+use crate::error::DecodeError;
+
+/// ID3v2 标签上限（05 T34：超过视为不支持）。
+pub const ID3_MAX_TAG: usize = 1 << 20;
+/// 重同步窗口上限（07 4.6）。
+pub const MAX_RESYNC: usize = 64 * 1024;
+
+/// 版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    /// MPEG-1。
+    Mpeg1,
+    /// MPEG-2（LSF）。
+    Mpeg2,
+    /// MPEG-2.5（LSF，非 ISO 正式扩展）。
+    Mpeg25,
+}
+
+impl Version {
+    /// 是否 LSF（低采样率帧，576 样点）。
+    pub const fn is_lsf(self) -> bool {
+        !matches!(self, Self::Mpeg1)
+    }
+}
+
+/// 声道模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelMode {
+    /// 立体声。
+    Stereo,
+    /// 联合立体声。
+    Joint,
+    /// 双声道。
+    Dual,
+    /// 单声道。
+    Mono,
+}
+
+/// Layer III 帧头。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// 版本。
+    pub version: Version,
+    /// 声道模式。
+    pub channel_mode: ChannelMode,
+    /// 码率（kbps）。
+    pub bitrate_kbps: u32,
+    /// 采样率（Hz）。
+    pub sample_rate: u32,
+    /// 是否有 CRC（16 bit 帧头校验）。
+    pub crc_protected: bool,
+    /// 整帧字节数（含 4 字节头）。
+    pub frame_len: usize,
+    /// 侧信息字节数。
+    pub side_info_len: usize,
+    /// 本帧样点数（MPEG-1 1152，LSF 576）。
+    pub samples_per_frame: usize,
+    /// 比例因子带宽表行号（0..8）。
+    pub sfb_row: usize,
+    /// 强度立体声标志。
+    pub i_stereo: bool,
+    /// 中/侧立体声标志。
+    pub ms_stereo: bool,
+}
+
+impl FrameHeader {
+    /// 全零（未打开时占位）。
+    pub const fn zero() -> Self {
+        Self {
+            version: Version::Mpeg1,
+            channel_mode: ChannelMode::Stereo,
+            bitrate_kbps: 0,
+            sample_rate: 44100,
+            crc_protected: false,
+            frame_len: 0,
+            side_info_len: 0,
+            samples_per_frame: 1152,
+            sfb_row: 6,
+            i_stereo: false,
+            ms_stereo: false,
+        }
+    }
+
+    /// 声道数。
+    pub const fn channels(self) -> usize {
+        match self.channel_mode {
+            ChannelMode::Mono => 1,
+            _ => 2,
+        }
+    }
+
+    /// 帧头 + CRC 的字节数（0 或 2）。
+    pub const fn header_and_crc(self) -> usize {
+        if self.crc_protected {
+            6
+        } else {
+            4
+        }
+    }
+
+    /// 解析 4 字节帧头。
+    #[allow(clippy::indexing_slicing)]
+    pub fn parse(b: [u8; 4]) -> Result<Self, DecodeError> {
+        if b[0] != 0xFF || (b[1] & 0xE0) != 0xE0 {
+            return Err(DecodeError::InvalidData);
+        }
+        let version = match (b[1] >> 3) & 0x03 {
+            0b11 => Version::Mpeg1,
+            0b10 => Version::Mpeg2,
+            0b00 => Version::Mpeg25,
+            _ => return Err(DecodeError::Unsupported),
+        };
+        // 只做 Layer III
+        if ((b[1] >> 1) & 0x03) != 0b01 {
+            return Err(DecodeError::Unsupported);
+        }
+        let crc_protected = (b[1] & 1) == 0;
+        let bitrate_idx = usize::from(b[2] >> 4);
+        let sr_idx = usize::from((b[2] >> 2) & 0x03);
+        if bitrate_idx == 0 || bitrate_idx == 15 || sr_idx == 3 {
+            // free-format / 非法码率 / 保留采样率
+            return Err(DecodeError::Unsupported);
+        }
+        let (bitrate_kbps, sample_rate, sfb_row) = if version.is_lsf() {
+            const BR_LSF: [u32; 16] = [
+                0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+            ];
+            const SR_LSF: [[u32; 3]; 2] = [[22050, 24000, 16000], [11025, 12000, 8000]];
+            let row = if version == Version::Mpeg2 { 0 } else { 1 };
+            let br = BR_LSF.get(bitrate_idx).copied().unwrap_or(0);
+            let sr = SR_LSF
+                .get(row)
+                .and_then(|r| r.get(sr_idx))
+                .copied()
+                .unwrap_or(0);
+            // MPEG-2: 24/22.05/16k → 行 2/3/4；MPEG-2.5: 12/11.025k → 行 0，8k → 行 1
+            let sfb = if version == Version::Mpeg2 {
+                2 + sr_idx
+            } else if sr_idx == 2 {
+                1
+            } else {
+                0
+            };
+            (br, sr, sfb)
+        } else {
+            const BR_M1: [u32; 16] = [
+                0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+            ];
+            const SR_M1: [u32; 3] = [44100, 48000, 32000];
+            let br = BR_M1.get(bitrate_idx).copied().unwrap_or(0);
+            let sr = SR_M1.get(sr_idx).copied().unwrap_or(0);
+            (br, sr, 5 + sr_idx)
+        };
+        if bitrate_kbps == 0 || sample_rate == 0 {
+            return Err(DecodeError::Unsupported);
+        }
+        let padding = usize::from((b[2] >> 1) & 1);
+        let coef = if version.is_lsf() { 72 } else { 144 };
+        let frame_len = (coef * bitrate_kbps as usize * 1000 / sample_rate as usize) + padding;
+        let channel_mode = match b[3] >> 6 {
+            0b00 => ChannelMode::Stereo,
+            0b01 => ChannelMode::Joint,
+            0b10 => ChannelMode::Dual,
+            _ => ChannelMode::Mono,
+        };
+        let channels = if channel_mode == ChannelMode::Mono {
+            1
+        } else {
+            2
+        };
+        let side_info_len = if version.is_lsf() {
+            if channels == 1 {
+                9
+            } else {
+                17
+            }
+        } else if channels == 1 {
+            17
+        } else {
+            32
+        };
+        let mode_ext = (b[3] >> 4) & 0x03;
+        let joint = channel_mode == ChannelMode::Joint;
+        Ok(Self {
+            version,
+            channel_mode,
+            bitrate_kbps,
+            sample_rate,
+            crc_protected,
+            frame_len,
+            side_info_len,
+            samples_per_frame: if version.is_lsf() { 576 } else { 1152 },
+            sfb_row,
+            i_stereo: joint && (mode_ext & 1) != 0,
+            ms_stereo: joint && (mode_ext & 2) != 0,
+        })
+    }
+}
+
+/// ID3v2 标签字节数（含头与可选 footer）；`0` 表示没有标签。
+#[allow(clippy::indexing_slicing)]
+pub fn id3v2_len(head: &[u8]) -> Option<usize> {
+    if head.len() < 10 || &head[0..3] != b"ID3" {
+        return Some(0);
+    }
+    let mut size = 0usize;
+    for i in 0..4 {
+        let b = head[6 + i];
+        if b & 0x80 != 0 {
+            return None; // syncsafe 违规
+        }
+        size = (size << 7) | usize::from(b);
+    }
+    let mut total = 10usize.checked_add(size)?;
+    if head[5] & 0x10 != 0 {
+        total = total.checked_add(10)?;
+    }
+    Some(total)
+}
+
+/// Xing/Info/VBRI 索引信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VbrTag {
+    /// 编码器写的总帧数（含预热帧）。
+    pub total_frames: Option<u64>,
+    /// LAME 编码器延迟（样点）。
+    pub delay: u32,
+    /// LAME 编码器尾部填充（样点）。
+    pub padding: u32,
+    /// 是否识别到 LAME 扩展块。
+    pub has_lame: bool,
+}
+
+impl VbrTag {
+    /// 可播放帧数（T35）：`总帧数 − delay − padding`。
+    pub fn playable_frames(&self, samples_per_frame: usize) -> Option<u64> {
+        let frames = self.total_frames?;
+        let spf = samples_per_frame as u64;
+        let total = frames.checked_mul(spf)?;
+        Some(
+            total
+                .saturating_sub(u64::from(self.delay))
+                .saturating_sub(u64::from(self.padding)),
+        )
+    }
+}
+
+/// 解析 Xing/Info/VBRI（`payload` = 侧信息区之后的 ancillary 数据）。
+#[allow(clippy::indexing_slicing)]
+pub fn parse_vbr(payload: &[u8]) -> Option<VbrTag> {
+    if let Some(t) = parse_xing(payload) {
+        return Some(t);
+    }
+    parse_vbri(payload)
+}
+
+/// Xing / Info 标签。
+#[allow(clippy::indexing_slicing)]
+pub fn parse_xing(p: &[u8]) -> Option<VbrTag> {
+    if p.len() < 8 {
+        return None;
+    }
+    if &p[0..4] != b"Xing" && &p[0..4] != b"Info" {
+        return None;
+    }
+    let flags = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+    let mut off = 8usize;
+    let mut total_frames = None;
+    if flags & 0x1 != 0 {
+        let b = p.get(off..off + 4)?;
+        total_frames = Some(u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
+        off += 4;
+    }
+    if flags & 0x2 != 0 {
+        off = off.checked_add(4)?;
+    }
+    if flags & 0x4 != 0 {
+        off = off.checked_add(100)?; // TOC
+    }
+    if flags & 0x8 != 0 {
+        off = off.checked_add(4)?;
+    }
+    let mut tag = VbrTag {
+        total_frames,
+        delay: 0,
+        padding: 0,
+        has_lame: false,
+    };
+    // LAME 块：0..8 版本、9 method、10 lowpass、11..18 peak、19..21 RG、23 flags、
+    // 24 bitrate、25..27 delay(12)+padding(12)
+    if let Some(l) = p.get(off..) {
+        if l.len() >= 28 && &l[0..4] == b"LAME" {
+            tag.has_lame = true;
+            let b25 = u32::from(l[25]);
+            let b26 = u32::from(l[26]);
+            let b27 = u32::from(l[27]);
+            tag.delay = (b25 << 4) | (b26 >> 4);
+            tag.padding = ((b26 & 0x0F) << 8) | b27;
+        }
+    }
+    Some(tag)
+}
+
+/// VBRI 标签（Fraunhofer，固定偏移 32 + 帧头 4 = 36）。
+#[allow(clippy::indexing_slicing)]
+pub fn parse_vbri(p: &[u8]) -> Option<VbrTag> {
+    if p.len() < 18 || &p[0..4] != b"VBRI" {
+        return None;
+    }
+    // 版本(2) + delay(2) + quality(2) 之后是 bytes(4)、frames(4)
+    let frames = p.get(14..18)?;
+    Some(VbrTag {
+        total_frames: Some(u64::from(u32::from_be_bytes([
+            frames[0], frames[1], frames[2], frames[3],
+        ]))),
+        delay: 0,
+        padding: 0,
+        has_lame: false,
+    })
+}
+
+/// 可播放帧 ↔ 编码帧换算（T35 唯一出口）。
+pub fn playable_to_encoded(playable: u64, spf: usize, delay: u32, padding: u32) -> u64 {
+    playable
+        .saturating_add(u64::from(delay))
+        .saturating_add(u64::from(padding))
+        .div_ceil(spf.max(1) as u64)
+}

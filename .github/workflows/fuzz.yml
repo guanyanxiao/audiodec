@@ -1,0 +1,127 @@
+name: fuzz
+
+# M1 出口：wav_decode ≥1 CPU 小时；M2 出口：flac_decode ≥24 CPU 小时；M3 出口：mp3_decode ≥12 CPU 小时；
+# M3.5 出口：aac_decode 12 CPU 小时；G4 的差额在 M4 补跑（00 第五编、04 第八编、09 C-28）。
+# 本机（Windows GNU）无法链接 libFuzzer，故由 Linux nightly 承担；夜间跑 + 手动触发。
+on:
+  schedule:
+    - cron: "0 18 * * *" # 每日 02:00 CST
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "单分片运行秒数（默认 3600 = 1 CPU 小时）"
+        required: false
+        default: "3600"
+      shard_count:
+        description: "分片数，同时作用于 flac_decode 与 mp3_decode（夜间基线 4；手动可 2/6）"
+        required: false
+        default: "4"
+        type: choice
+        options: ["2", "4", "6"]
+
+jobs:
+  wav_decode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run wav_decode
+        run: |
+          SECS="${{ github.event.inputs.seconds }}"
+          SECS="${SECS:-3600}"
+          cd fuzz
+          mkdir -p corpus/wav_decode
+          cp -n seeds/wav_decode/*.wav corpus/wav_decode/
+          cargo fuzz run wav_decode -- -max_total_time="$SECS" -timeout=30 -rss_limit_mb=1024 -print_final_stats=1
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+  flac_decode:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }} # 夜间 4 分片 × 3600s = 14400 CPU 秒/夜；手动可 2/6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Restore corpus (shard ${{ matrix.shard }})
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/flac_decode
+          key: flac-corpus-shard${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: flac-corpus-shard${{ matrix.shard }}-
+      - name: Run flac_decode
+        run: |
+          SECS="${{ github.event.inputs.seconds }}"
+          SECS="${SECS:-3600}"
+          cd fuzz
+          mkdir -p corpus/flac_decode
+          cp -n seeds/flac_decode/*.flac corpus/flac_decode/
+          cargo fuzz run flac_decode -- -max_total_time="$SECS" -timeout=30 -rss_limit_mb=1024 -print_final_stats=1
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-flac-shard${{ matrix.shard }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+  plan:
+    # 分片数来自手动输入（夜间调度取默认 4）；matrix 需要静态值，故先把它算成 JSON 数组。
+    # flac_decode 与 mp3_decode 共用同一份分片列表，手动触发时两个 target 同步加跑。
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.gen.outputs.shards }}
+    steps:
+      - id: gen
+        name: Compute shard list
+        run: |
+          N="${{ github.event.inputs.shard_count }}"
+          N="${N:-4}"
+          case "$N" in 2|4|6) ;; *) N=4 ;; esac
+          echo "shards=[$(seq -s, 1 "$N")]" >> "$GITHUB_OUTPUT"
+  mp3_decode:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }} # 夜间 4 分片 × 3600s = 14400 CPU 秒/夜；手动可 2/6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Restore corpus (shard ${{ matrix.shard }})
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/mp3_decode
+          key: mp3-corpus-shard${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: mp3-corpus-shard${{ matrix.shard }}-
+      - name: Run mp3_decode
+        run: |
+          SECS="${{ github.event.inputs.seconds }}"
+          SECS="${SECS:-3600}"
+          cd fuzz
+          mkdir -p corpus/mp3_decode
+          cp -n seeds/mp3_decode/*.mp3 corpus/mp3_decode/
+          cargo fuzz run mp3_decode -- -max_total_time="$SECS" -timeout=30 -rss_limit_mb=1024 -print_final_stats=1
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-mp3-shard${{ matrix.shard }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

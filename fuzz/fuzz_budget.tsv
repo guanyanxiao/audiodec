@@ -1,0 +1,7 @@
+# fuzz 计时账本（04 第八编口径：只记真实运行时长，单位秒）
+# 日期	目标	执行环境	秒数	结论
+2026-12-16	wav_decode	本地 fuzz_smoke（确定性变异，非 libFuzzer）	0	25k 变异用例通过，未计入 1 CPU 小时预算
+2026-12-16	wav_decode	云主机 Linux nightly-2026-12-15，4 进程并行段一	2400	约 600s/进程，容器重启中断；无 crash、无 artifact，不计入的仅为被截断的尾部
+2026-12-16	wav_decode	云主机 Linux nightly-2026-12-15，4 进程并行段二	1244	4×311s 正常结束；12,042,961 次执行、零 crash、零 artifact；最大覆盖 338 edges / 1076 features
+2026-12-16	wav_decode	合计	3644	已达 M1 出口 ≥1 CPU 小时（3600s）要求，44s 余量
+2026-12-16	mp3_decode	云主机 Linux nightly，六种子语料冒烟 60s	60	16,896 次执行、零 crash、零 artifact、633 个新覆盖单元；峰值 RSS 396MB，未计入 M3 预算

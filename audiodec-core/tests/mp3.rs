@@ -1,0 +1,229 @@
+//! MP3 帧层与元信息（07 第四编 4.1–4.5）。
+
+use std::sync::Arc;
+
+use audiodec_core::decoders::mp3::{
+    id3v2_len, parse_header, parse_vbr, ChannelMode, FrameHeader, Version,
+};
+use audiodec_core::{probe, AudioSource, BytesSource, DecodeError, Decoder, Format, Mp3Decoder};
+
+/// MPEG-1 Layer III，128 kbps，44.1 kHz，立体声，无 padding。
+fn hdr_m1_128_stereo() -> [u8; 4] {
+    [0xFF, 0xFB, 0x90, 0x00]
+}
+
+#[test]
+fn mpeg1_frame_len_and_side_info() {
+    let h = FrameHeader::parse(hdr_m1_128_stereo()).expect("合法帧头");
+    assert_eq!(h.version, Version::Mpeg1);
+    assert_eq!(h.channel_mode, ChannelMode::Stereo);
+    assert_eq!(h.bitrate_kbps, 128);
+    assert_eq!(h.sample_rate, 44100);
+    // 144 * 128000 / 44100 = 417.9 → 417，无 padding
+    assert_eq!(h.frame_len, 417);
+    assert_eq!(h.side_info_len, 32);
+    assert_eq!(h.samples_per_frame, 1152);
+    assert_eq!(h.channels(), 2);
+    assert!(!h.crc_protected);
+}
+
+#[test]
+fn padding_bit_extends_frame() {
+    // b2 = 0x92：bit1 = padding
+    let h = FrameHeader::parse([0xFF, 0xFB, 0x92, 0x00]).expect("合法帧头");
+    assert_eq!(h.frame_len, 418);
+}
+
+#[test]
+fn mono_side_info_is_17_bytes() {
+    // b3 = 0xC0：channel_mode = mono
+    let h = FrameHeader::parse([0xFF, 0xFB, 0x90, 0xC0]).expect("合法帧头");
+    assert_eq!(h.channel_mode, ChannelMode::Mono);
+    assert_eq!(h.side_info_len, 17);
+    assert_eq!(h.channels(), 1);
+}
+
+#[test]
+fn lsf_uses_576_samples_and_72_coefficient() {
+    // MPEG-2 (version bits 10)，64 kbps，22.05 kHz，立体声
+    let h = FrameHeader::parse([0xFF, 0xF3, 0x80, 0x00]).expect("合法帧头");
+    assert_eq!(h.version, Version::Mpeg2);
+    assert_eq!(h.bitrate_kbps, 64);
+    assert_eq!(h.sample_rate, 22050);
+    // 72 * 64000 / 22050 = 208.9 → 208
+    assert_eq!(h.frame_len, 208);
+    assert_eq!(h.samples_per_frame, 576);
+    assert_eq!(h.side_info_len, 17);
+}
+
+#[test]
+fn mpeg25_lowest_sample_rate() {
+    // MPEG-2.5 (version bits 00)，8 kbps，8 kHz，单声道
+    let h = FrameHeader::parse([0xFF, 0xE3, 0x18, 0xC0]).expect("合法帧头");
+    assert_eq!(h.version, Version::Mpeg25);
+    assert_eq!(h.sample_rate, 8000);
+    assert_eq!(h.frame_len, 72);
+    assert_eq!(h.side_info_len, 9);
+}
+
+#[test]
+fn crc_flag_shifts_side_info() {
+    // b1 = 0xFA：protection bit = 0 → 有 CRC
+    let h = FrameHeader::parse([0xFF, 0xFA, 0x90, 0x00]).expect("合法帧头");
+    assert!(h.crc_protected);
+    assert_eq!(h.header_and_crc(), 6);
+}
+
+#[test]
+fn rejects_non_layer3_free_format_and_reserved() {
+    // Layer II（b1 位 2..1 = 10）
+    assert!(FrameHeader::parse([0xFF, 0xFD, 0x90, 0x00]).is_err());
+    // free-format（bitrate_idx = 0）
+    assert!(FrameHeader::parse([0xFF, 0xFB, 0x00, 0x00]).is_err());
+    // 非法码率（bitrate_idx = 1111）
+    assert!(FrameHeader::parse([0xFF, 0xFB, 0xF0, 0x00]).is_err());
+    // 保留采样率（sr_idx = 11）
+    assert!(FrameHeader::parse([0xFF, 0xFB, 0x9C, 0x00]).is_err());
+    // 保留版本（version bits 01）
+    assert!(FrameHeader::parse([0xFF, 0xEB, 0x90, 0x00]).is_err());
+    // 同步码不完整
+    assert!(parse_header(&[0xFF, 0xFB, 0x90]).is_err());
+    assert!(FrameHeader::parse([0xFE, 0xFB, 0x90, 0x00]).is_err());
+}
+
+#[test]
+fn id3v2_syncsafe_length() {
+    // size = 0x80,0x00,0x00,0x00 → 非法（最高位为 1）
+    assert!(id3v2_len(&[b'I', b'D', b'3', 4, 0, 0, 0x80, 0, 0, 0]).is_none());
+    // 普通标签：size bytes 00 00 00 0A → 10 + 10 = 20
+    let len = id3v2_len(&[b'I', b'D', b'3', 4, 0, 0, 0x00, 0x00, 0x00, 0x0A]).expect("合法标签");
+    assert_eq!(len, 20);
+    // footer 标志位：再加 10
+    let len = id3v2_len(&[b'I', b'D', b'3', 4, 0, 0x10, 0x00, 0x00, 0x00, 0x0A]).expect("合法标签");
+    assert_eq!(len, 30);
+    // 非 ID3
+    // 非 ID3：返回 0（可跳 0 字节），不是 None。\n    assert_eq!(id3v2_len(&[0xFF, 0xFB, 0x90, 0x00]), Some(0));
+}
+
+/// 构造一帧：帧头 + side info，`Xing`/`LAME` 等索引信息落在 side info 之后的 ancillary 区。
+fn frame_with_ancillary(header: [u8; 4], fill: impl Fn(&mut [u8])) -> Vec<u8> {
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let mut frame = vec![0u8; h.frame_len];
+    frame[..4].copy_from_slice(&header);
+    let base = h.header_and_crc() + h.side_info_len;
+    fill(&mut frame[base..]);
+    frame
+}
+
+#[test]
+fn xing_with_lame_delay_and_padding() {
+    let header = hdr_m1_128_stereo();
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let frame = frame_with_ancillary(header, |side| {
+        // flags = frames | bytes
+        side[..4].copy_from_slice(b"Xing");
+        side[4..8].copy_from_slice(&0x0000_0003u32.to_be_bytes());
+        side[8..12].copy_from_slice(&1234u32.to_be_bytes()); // frames
+        side[12..16].copy_from_slice(&500_000u32.to_be_bytes()); // bytes
+                                                                 // LAME 标签紧跟其后
+        let tag = &mut side[16..];
+        tag[..9].copy_from_slice(b"LAME3.100");
+        // 第 25..27 字节：delay = 576 (0x240)，padding = 1105 (0x451)
+        tag[25] = 0x24;
+        tag[26] = 0x04;
+        tag[27] = 0x51;
+    });
+    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    assert_eq!(tag.total_frames, Some(1234));
+    assert!(tag.has_lame);
+    assert_eq!(tag.delay, 576);
+    assert_eq!(tag.padding, 1105);
+    // 可播放帧数 = 1234*1152 - 576 - 1105
+    assert_eq!(tag.playable_frames(1152), Some(1_234 * 1152 - 576 - 1105));
+}
+
+#[test]
+fn xing_without_lame_leaves_trim_zero() {
+    let header = hdr_m1_128_stereo();
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let frame = frame_with_ancillary(header, |side| {
+        side[..4].copy_from_slice(b"Info");
+        side[4..8].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+        side[8..12].copy_from_slice(&777u32.to_be_bytes());
+    });
+    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    assert_eq!(tag.total_frames, Some(777));
+    assert!(!tag.has_lame);
+    assert_eq!(tag.delay, 0);
+    assert_eq!(tag.padding, 0);
+}
+
+#[test]
+fn vbri_is_recognised_at_fixed_offset() {
+    let header = hdr_m1_128_stereo();
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let mut frame = frame_with_ancillary(header, |_| {});
+    // VBRI 固定在帧头后 32 字节
+    frame[36..40].copy_from_slice(b"VBRI");
+    frame[50..54].copy_from_slice(&5000u32.to_be_bytes());
+    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    assert_eq!(tag.total_frames, Some(5000));
+    assert!(!tag.has_lame);
+}
+
+#[test]
+fn no_index_means_unknown_total() {
+    let header = hdr_m1_128_stereo();
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let frame = frame_with_ancillary(header, |_| {});
+    assert!(
+        parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).is_none(),
+        "无索引应为 None"
+    );
+}
+
+#[test]
+fn probe_detects_raw_mp3() {
+    let raw = [0xFF, 0xFB, 0x90, 0x00, 0x00, 0x00];
+    let mut src = BytesSource::new(Arc::from(&raw[..]));
+    assert_eq!(probe(&mut src).expect("识别"), Format::Mp3);
+    // 探测不得推进游标
+    assert_eq!(src.position(), 0);
+}
+
+#[test]
+fn probe_skips_id3v2_then_detects() {
+    let mut data = vec![b'I', b'D', b'3', 4, 0, 0, 0x00, 0x00, 0x00, 0x0A];
+    data.extend_from_slice(&[0u8; 10]);
+    data.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    let mut src = BytesSource::new(Arc::from(&data[..]));
+    assert_eq!(probe(&mut src).expect("识别"), Format::Mp3);
+    assert_eq!(src.position(), 0);
+}
+
+#[test]
+fn probe_rejects_oversized_id3() {
+    // size = 0x7F,0x7F,0x7F,0x7F = 268435455 > 1MB
+    let data = [b'I', b'D', b'3', 4, 0, 0, 0x7F, 0x7F, 0x7F, 0x7F];
+    let mut src = BytesSource::new(Arc::from(&data[..]));
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+}
+
+#[test]
+fn probe_rejects_random_bytes() {
+    let data = [0u8; 64];
+    let mut src = BytesSource::new(Arc::from(&data[..]));
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+}
+
+/// fuzz 回归（C-31）：大值区带表耗尽时必须终止；修复前此输入会死循环。
+#[test]
+fn huffman_terminates_when_band_table_exhausted() {
+    let data: std::sync::Arc<[u8]> =
+        std::sync::Arc::from(&include_bytes!("data/hang_c2e33f69.mp3")[..]);
+    let mut dec = Mp3Decoder::new();
+    dec.open(Box::new(BytesSource::new(data))).expect("open");
+    let mut buf = [0i16; 4608];
+    let n = dec.read_i16(&mut buf).expect("read");
+    assert!(n > 0);
+}

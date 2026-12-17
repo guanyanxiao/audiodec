@@ -1,0 +1,7 @@
+# 统一换行，避免 Windows/macOS/Linux 互相污染
+* text=auto eol=lf
+
+*.bin binary
+*.flac binary
+*.mp3 binary
+*.wav binary

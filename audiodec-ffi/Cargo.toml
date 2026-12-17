@@ -1,0 +1,17 @@
+[package]
+name = "audiodec-ffi"
+description = "audiodec 的 C ABI 层：extern \"C\" 薄封装 + 边界防护"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+# rlib 供 workspace 内集成测试与 C 语言宿主共用同一份源码；cdylib/staticlib 才是交付物。
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+# M0 空壳期尚未引用，cargo 会提示 unused_dependencies —— 属预期，M1 落地 ABI 时使用，勿删（02 第三编）
+audiodec-core = { path = "../audiodec-core" }
+audiodec-io = { path = "../audiodec-io" }

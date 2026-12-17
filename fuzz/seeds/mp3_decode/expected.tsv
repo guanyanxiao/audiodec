@@ -1,0 +1,9 @@
+# MP3 bit-exact 基线（09 C-27）：文件名<TAB>可播放帧数<TAB>FNV-1a-64
+# 生成：cargo run -p audiodec --example mp3bitexact -- fuzz/seeds/mp3_decode --emit
+# 六样本的 MD5 证据见 09 C-27 表；FNV 与 MD5 由同一字节流算出，改算法或换样本后须重算并同步 09。
+t.mp3	47232	25119d6205d0cd71
+t_a.mp3	47232	25119d6205d0cd71
+t_b.mp3	47232	4186ebefb5953f10
+t_c.mp3	50688	6af78eb2bb97abe1
+t_d.mp3	24192	63a554e954aa1379
+t_e.mp3	9792	faf31a189fd59a3c

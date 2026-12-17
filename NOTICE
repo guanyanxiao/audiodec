@@ -1,0 +1,17 @@
+audiodec
+Copyright (c) 2026 GYX · guanyanxiao@outlook.com
+All rights reserved. 保留所有权利，未授予使用许可。
+
+---
+
+第三方数据（仅数据，不含代码）
+
+minimp3 — https://github.com/lieff/minimp3
+  License: CC0 1.0 Universal (public domain dedication)
+  Used in: audiodec-core/src/decoders/mp3/tables.rs
+  范围：MP3 Layer III 的量化表、比例因子带表、合成窗表、霍夫曼码表与其查表树，
+        由脚本从 minimp3.h 机械转录为 Rust 常量。
+  未取：minimp3 的任何算法实现；解码流程按公开规范用 Rust 独立重写。
+  溯源记录：06-格式规范参考与检索指引.md 第三编 3.5。
+
+CC0 1.0 不要求署名，本段为主动溯源，不构成对使用者的额外义务。
