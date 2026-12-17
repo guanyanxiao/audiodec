@@ -309,24 +309,37 @@ fn decoder_seek_matches_sequential_on_every_seed() {
                 }
                 got.extend_from_slice(&buf[..n]);
             }
-            let start = usize::try_from(actual).unwrap() * nch;
-            assert_eq!(got.len(), all.len() - start, "{name} seek({want}) 长度");
-            let warm = 2 * spf * nch;
-            for (i, (&g, &s)) in got.iter().zip(all[start..].iter()).enumerate() {
-                if i < warm {
-                    assert!(
-                        (g - s).abs() <= 1e-5,
-                        "{name} seek({want}) 落点帧第 {i} 个样点差 {}",
-                        (g - s).abs()
-                    );
-                } else {
-                    assert_eq!(
-                        g.to_bits(),
-                        s.to_bits(),
-                        "{name} seek({want}) 第 {i} 个样点不逐位相等"
-                    );
-                }
-            }
+            assert_tail_matches(name, want, &got, &all, actual, nch, spf);
+        }
+    }
+}
+
+/// 09 C-38：落点帧逐采样 ≤1e-5；落点之后第 2 帧起 `f32` 位模式逐位相同。
+fn assert_tail_matches(
+    name: &str,
+    want: u64,
+    got: &[f32],
+    all: &[f32],
+    actual: u64,
+    nch: usize,
+    spf: usize,
+) {
+    let start = usize::try_from(actual).unwrap() * nch;
+    assert_eq!(got.len(), all.len() - start, "{name} seek({want}) 长度");
+    let warm = 2 * spf * nch;
+    for (i, (&g, &s)) in got.iter().zip(all[start..].iter()).enumerate() {
+        if i < warm {
+            assert!(
+                (g - s).abs() <= 1e-5,
+                "{name} seek({want}) 落点帧第 {i} 个样点差 {}",
+                (g - s).abs()
+            );
+        } else {
+            assert_eq!(
+                g.to_bits(),
+                s.to_bits(),
+                "{name} seek({want}) 第 {i} 个样点不逐位相等"
+            );
         }
     }
 }
@@ -355,4 +368,100 @@ fn decoder_forward_only_on_stream_source() {
     assert_eq!(d.seek(0), Err(DecodeError::Unsupported));
     let fwd = d.seek(5000).expect("前向 seek");
     assert_eq!(fwd, 5000);
+}
+
+// ---- 坏帧重同步（05 T23/T97）----
+
+fn frame_offsets(data: &[u8]) -> Vec<usize> {
+    let mut v = Vec::new();
+    let mut off = 45; // 本仓种子的 ID3v2 标签长度
+    while off + 4 <= data.len() {
+        let Ok(h) = parse_header(&data[off..]) else {
+            break;
+        };
+        v.push(off);
+        off += h.frame_len;
+    }
+    v
+}
+
+#[test]
+fn decoder_resyncs_after_garbage_between_frames() {
+    let data = SEEKS_SEEDS[0].1;
+    let (all, _, _) = decode_all(data);
+    let offs = frame_offsets(data);
+    assert!(offs.len() > 10, "种子帧数不足");
+    let cut = offs[6];
+    let mut broken = data[..cut].to_vec();
+    broken.extend_from_slice(&[0u8; 16]);
+    broken.extend_from_slice(&data[cut..]);
+
+    let mut d = open_mp3(&broken);
+    let mut got = Vec::new();
+    let mut buf = vec![0.0f32; 4096];
+    loop {
+        let n = d.read_f32(&mut buf).expect("重同步后不该报错");
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got.len(), all.len(), "插垃圾不应丢帧或补帧");
+    let tail = 8192.min(got.len());
+    for (i, (&g, &s)) in got[got.len() - tail..]
+        .iter()
+        .zip(all[all.len() - tail..].iter())
+        .enumerate()
+    {
+        assert_eq!(g.to_bits(), s.to_bits(), "尾部第 {i} 个样点应逐位相同");
+    }
+}
+
+#[test]
+fn decoder_stops_after_unrecoverable_garbage() {
+    let data = SEEKS_SEEDS[0].1;
+    let offs = frame_offsets(data);
+    let mut broken = data[..offs[1]].to_vec();
+    broken.extend_from_slice(&vec![0u8; 64 * 1024]);
+
+    let mut d = open_mp3(&broken);
+    let mut got = 0usize;
+    let mut buf = vec![0.0f32; 4096];
+    loop {
+        let n = d.read_f32(&mut buf).expect("扫不到同步字按流结束");
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    assert!(got > 0, "首帧应解出");
+    assert_eq!(got, 1152 * 2, "64 KiB 垃圾内无可同步帧，只应输出首帧");
+}
+
+#[test]
+fn decoder_seek_backwards_after_playback() {
+    let (name, data) = SEEKS_SEEDS[0];
+    let (all, nch, spf) = decode_all(data);
+    let mut d = open_mp3(data);
+    let mut buf = vec![0.0f32; 2 * 5000];
+    let mut played = 0usize;
+    while played < 20_000 {
+        let n = d.read_f32(&mut buf).expect("读");
+        if n == 0 {
+            break;
+        }
+        played += n / nch;
+    }
+    assert!(played >= 20_000);
+    // 回退：必须走"重扫帧头 → 冷启动 → 预热"路径，不能沿用当前滤波历史。
+    assert_eq!(d.seek(5000), Ok(5000));
+    let mut got = Vec::new();
+    loop {
+        let n = d.read_f32(&mut buf).expect("读");
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_tail_matches(name, 5000, &got, &all, 5000, nch, spf);
 }

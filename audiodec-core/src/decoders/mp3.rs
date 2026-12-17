@@ -34,6 +34,8 @@ const MAX_FRAME_BYTES: usize = 2304;
 const RESERVOIR_BYTES: usize = 511;
 /// seek 预热最多回溯的帧数（05 T96）。
 const MAX_WARM_FRAMES: u64 = 32;
+/// 连续重同步失败上限（05 T23）。
+const MAX_RESYNC_FAILS: u32 = 32;
 
 /// MP3 解码器。
 pub struct Mp3Decoder {
@@ -277,8 +279,8 @@ impl Mp3Decoder {
         src.seek(SeekFrom::Start(off))
             .map_err(DecodeError::from_source)?;
         self.reservoir_len = 0;
-        self.pcm = Vec::new();
-        self.pcm_pos = 0;
+        // 保留 pcm 缓冲（帧长/声道不变），只标记已消费。
+        self.pcm_pos = self.pcm.len();
         self.grbuf = [0.0; 2 * 576];
         self.overlap = [0.0; 2 * 288];
         self.qmf = [0.0; 15 * 64];
@@ -287,13 +289,71 @@ impl Mp3Decoder {
         Ok(())
     }
 
+    /// 解一帧；坏帧丢弃并在 `MAX_RESYNC` 字节内重同步（05 T23）。
+    fn decode_one(&mut self) -> Result<bool, DecodeError> {
+        let mut failures = 0u32;
+        loop {
+            match self.decode_attempt() {
+                Ok(v) => return Ok(v),
+                Err(DecodeError::InvalidData) => {
+                    failures += 1;
+                    if failures >= MAX_RESYNC_FAILS {
+                        return Err(DecodeError::InvalidData);
+                    }
+                    if !self.resync()? {
+                        return Ok(false);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// 丢弃当前帧残骸，扫描下一个自洽帧头；找到则放进 `pending`，不推进 position。
+    #[allow(clippy::indexing_slicing)]
+    fn resync(&mut self) -> Result<bool, DecodeError> {
+        self.reservoir_len = 0;
+        self.pcm_pos = self.pcm.len();
+        self.grbuf = [0.0; 2 * 576];
+        self.overlap = [0.0; 2 * 288];
+        self.qmf = [0.0; 15 * 64];
+        self.ist_pos = [[0u8; 40]; 2];
+        // 逐字节读：找到同步字时游标必须正好停在 4 字节帧头之后，
+        // 块读会把找到位置之后的内容一起吞掉（不可 seek 源无法回退）。
+        let mut win = [0u8; 4];
+        let mut seen = 0usize;
+        let mut byte = [0u8; 1];
+        while seen < MAX_RESYNC {
+            let n = {
+                let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
+                src.read(&mut byte).map_err(DecodeError::from_source)?
+            };
+            if n == 0 {
+                return Ok(false);
+            }
+            seen += 1;
+            win.rotate_left(1);
+            win[3] = byte[0];
+            if seen < 4 || win[0] != 0xFF || win[1] & 0xE0 != 0xE0 {
+                continue;
+            }
+            if let Ok(hdr) = FrameHeader::parse(win) {
+                if hdr.frame_len > hdr.header_and_crc() && hdr.frame_len <= MAX_FRAME_BYTES {
+                    self.pending = Some(win);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// 解一帧；成功返回 `true`，码流结束返回 `false`。
     #[allow(
         clippy::indexing_slicing,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn decode_one(&mut self) -> Result<bool, DecodeError> {
+    fn decode_attempt(&mut self) -> Result<bool, DecodeError> {
         let mut hdr_bytes = [0u8; 4];
         let hdr = match self.pending.take() {
             Some(h4) => FrameHeader::parse(h4)?,

@@ -719,6 +719,16 @@
 - 必守：预热起点不许写死 3 帧、也不许跳过预热直接解；不可 seek 源的首帧头必须显式交接；delay 裁剪与 `total_frames` 必须同源（同一个 LAME 标签），禁止硬编码 1105/576。
 - 关联：05 T30/T35、09 C-12/C-13/C-38/C-39、`audiodec-core/tests/mp3.rs` 的 `decoder_seek_matches_sequential_on_every_seed`、`decoder_forward_only_on_stream_source`。
 
+### T97 重同步实现的两个自踩坑：块读吞字节、清空输出缓冲 `[V]`
+
+- 现象：T23 要求的"坏帧丢弃 + ≤64 KiB 内重找同步字"此前根本没实现，坏一帧就整文件 `InvalidData`。补实现时连踩两处：
+  1. **块读吞字节**：按 512 字节块扫同步字，找到时游标已经越过帧头几百字节；可 seek 源能回退，不可 seek 的流回不去 → 后续全错。改为逐字节滑动窗口（4 字节窗），找到时游标正好停在帧头之后；代价只落在坏帧路径上。
+  2. **清空输出缓冲**：重同步里 `self.pcm = Vec::new()` 看起来是"重置状态"，但 `decode_attempt` 只往已有缓冲里写、不重新分配 → 之后每帧都"解成功但 pcm 长度为 0"，表现为**读完整个文件却一个样点都不输出**、`read_f32` 返回 0。改为只把 `pcm_pos` 置到 `pcm.len()`（标记已消费）。同一个坑在 `restart_at` 里也有，之前没暴露是因为测试只从新解码器向前 seek，没走冷启动路径。
+- 处置：`decode_one` 拆成"重试外壳 + `decode_attempt`"：`InvalidData` → `resync()`（清零位储器/重叠/合成滤波/强度立体声位置，逐字节找自洽帧头，放进 `pending` 交接）→ 继续解；64 KiB 内找不到按流结束；连续 32 次失败才 `InvalidData`。重同步期间不推进 position。
+- 实测：帧 6 前插 16 字节 `0x00` → 输出总长不变、尾部逐位相同；首帧后接 64 KiB 纯零 → 只输出首帧并按流结束，不报错。
+- 必守：重同步不许清空/重建输出缓冲，只许改游标；扫同步字不许用块读（除非能找到原位置回退）；"解成功"必须同时保证 `pcm` 非空，否则就是本条的复发。
+- 关联：05 T23/T96、09 C-38、`audiodec-core/tests/mp3.rs` 的 `decoder_resyncs_after_garbage_between_frames`、`decoder_stops_after_unrecoverable_garbage`。
+
 ### T90 `fill_element` / `data_stream_element` 的 8 位扩展计数取 0 时无符号下溢 `[V]`
 
 - 现象：fuzz 首轮（2026-12-17，CI run 50016546772）`aac_decode` 四个分片全部崩溃，栈顶同一行：`ics.rs` 的 `count += br.read(8)? as usize - 1`，`0 - 1` 下溢 panic（fuzz 构建开着 overflow check，release 会静默回绕成天文数字去 `skip_bits`）。
@@ -749,6 +759,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.25 | 2026-12-18 | 第十编（新增 T97） | T97：MP3 重同步落地时的两个坑——块读吞掉同步字之后的字节、重同步清空 `pcm` 导致全程零输出（`restart_at` 同病）；记实测与三条必守 | 插入垃圾与 64 KiB 纯零垃圾两个回归用例 |
 | v1.24 | 2026-12-18 | 第十编（新增 T96） | T96：MP3 `seek` 预热起点（回溯 `mdb==0`，上限 32 帧）、不可 seek 源首帧头交接、LAME `delay/padding` 在解码侧裁剪；记 4 样本 × 4 落点逐位相等 | 09 C-38/C-39 草案；`decoder_seek_matches_sequential_on_every_seed` |
 | v1.21 | 2026-12-17 | 第十编（新增 T93）、第八编之外无改动 | T93：AAC 探测接入的两帧判据与其代价（单帧流/ADIF 不被识别、8 KiB 预算外判据不足），并记「不许放宽成单帧头」 | 09 C-30 第 7 项；5 份真实样本 + 三类负样本实测 |
 | v1.20 | 2026-12-17 | 第十编（T19 补实测反例，新增 T92） | T19：`bits()` 上限 32→33 的实测反例（32-bit 立体声侧声道 33 位），补自建码流回归；T92：WAV `data` 长度越界钳制策略（09 C-36）及与 ffmpeg 的逐字节证据 | 外部独立审查 F1；本仓实测 |
