@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.6
+**版本**：v1.7
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -376,6 +376,25 @@
 - 本仓对应硬约束：所有长度/计数（`sect_len`、`max_sfb`、`num_window_groups`、`swb` 索引、后续 Huffman 的 `max_idx`）一律先校验后使用，禁止"先按位读、事后靠断言兜"。
 - 关联：AAC、安全、输入校验。
 
+### T56 从闭源公告反推的"缺校验"缺陷类型 `[I]`
+- 前提：闭源解码器（Apple CoreAudio、厂商内置 AAC、各类播放器商业核）不公开掩码与字段语义，公告只描述**影响与修复动作**。它们能提供"缺陷类型"，不能提供"字段该怎么解"（边界见 09 C-32 第 4 项）。
+- 归纳到的类型（按公告措辞归类，非逐案引用）：
+  1. **长度未与剩余缓冲核对** → 越界读（"out-of-bounds read … improved bounds checking"）。
+  2. **计数与表容量不一致** → 越界写（"write past the end of an allocated buffer"）。
+  3. **仅做边界检查、未做大小校验** → 溢出（"buffer overflow … improved size validation"，含 Fraunhofer IIS 研究者报告的案例）。
+  4. **跨帧/跨调用状态未无条件复位** → 累加型整数溢出绕过尺寸检查（FFmpeg APAC `bitstream_index` 未复位，CWE-190，2026-11 公告）。
+- 必守（映射到本仓）：
+  - 一切长度先校验再使用：`sect_len`、`max_sfb`、`num_window_groups`、`swb` 下标、后续 Huffman 的 `max_idx` / `no_lines`。
+  - 累加字段（段长、比例因子差分、位游标）**每步判上限**，禁止"先加再判"。
+  - 跨帧状态（噪声能量、TNS、上一帧 `global_gain` 等）**每帧入口显式复位**，不得依赖"上次恰好归零"。
+  - 数组写入必须由"已经校验过的计数"驱动，不得由码流里的裸索引驱动。
+- 关联：AAC、安全、输入校验、跨帧状态。
+
+### T57 "闭源比开源强"不构成语义依据 `[I]`
+- 现象：商业解码器确实更耐脏流（能放更多畸形文件），但它的宽容是**产品策略**，没有公开判据。
+- 必守：不得因为"某个商业播放器能放"就放宽本仓的校验；宽容行为一律走 09 C-32 第 3 项的例外通道（须有实测样本 + 登记豁免）。
+- 关联：AAC、容错策略。
+
 ## 第九编 检索关键词（与 06 联动）
 
 - 安全类：`CVE {format} decoder`、`oss-fuzz {lib} crash`、`integer overflow {format} decode`、`heap buffer overflow {format}`、`out of bounds read {format}`
@@ -393,6 +412,7 @@
 | v1.1 | 2026-12-16 | 全文 | 引入证据分级 `[V]/[I]/[U]`；**推翻 T20/T21**（帧头 code=0 是继承而非错误）；新增 T29-T38；原 8 条无法核实的 CVE/issue 降级 `[U]` 并保留行为；新增已核实 CVE 表（14 条 + 2 条间接）；新增 FLAC CRC 策略（T31/C-25） | C-09 C-12 C-19 C-25 |
 | v1.2 | 2026-12-16 | T5 | seek 误差上界区分"MP3 帧"与"采样帧"，补 MPEG-2/2.5 的 576 采样帧 | 外部审阅 P1 |
 | v1.3 | 2026-12-16 | T15 | 追加 T15-B：EXTENSIBLE `valid_bits < bits` 不得右移（MSB 左对齐，容器即满量程）；`valid_bits` 仅上报 | **09 C-26**（M1 实现期发现） |
+| v1.7 | 2026-12-17 | 第十编（新增 T56/T57） | 从闭源公告反推四类"缺校验"缺陷（长度未核对/计数与容量不符/仅边界检查未尺寸校验/跨帧状态未复位），落成本仓四条硬约束；明确"商业解码器能放"不构成放松校验的依据 | Apple 安全公告与 ZDI 条目（`[I]`，仅类型归纳）；FFmpeg APAC CVE-2026-125267（`[V]`，公开细节）；09 C-32 |
 | v1.6 | 2026-12-17 | 第十编（新增 T54/T55）、第八编 | T51-T53 各补第三条独立血缘来源（FDK-AAC，Fraunhofer 系）；新增 T54（段长可否越过 `max_sfb` 的实现分歧，按 09 C-32 取严格）、T55（闭源公告只作旁证，用于确立"长度字段一律先校验"）；第八编补多源交叉流程 | 09 C-32；FDK-AAC `block.cpp`/`stereo.cpp`/`channelinfo.cpp`；Apple 安全公告（`[I]`） |
 | v1.5 | 2026-12-17 | 第十编（新增 T51-T53） | 补录三处实测踩坑：段长位宽分档 + escape 累加、`ms_used` 长度=窗组×`max_sfb`、`scale_factor_grouping` 位 1 表示同组 | FFmpeg `aacdec.c` `decode_band_types()`/`decode_mid_side_stereo()`/`ics_info` 分组循环 + FAAD2 2.11.4 `syntax.c` `section_data()`/`window_grouping_info()`（两份独立实现一致） |
 | v1.4 | 2026-12-17 | 第十编（新增 T39-T50） | 补录 AAC-LC 专项 12 条：零长度 section、码本 11 escape 无上限、反量化索引越界、比例因子差分越界、PNS 噪声能量语义与溢出、`ms_mask_present==3` 保留值、common_window 重复解析、强度立体声 pos=15、短窗分组末组、多元素 rdb、ADTS 异常帧语义；每条标 `[V]/[I]` 与来源 | 外部前辈记录（FFmpeg PR #26811、FAAD2 2.11.3 ChangeLog、FFmpeg aac.c/aacdec.c）+ 09 C-30 |
