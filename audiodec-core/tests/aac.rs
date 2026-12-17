@@ -204,6 +204,7 @@ use audiodec_core::decoders::aac::ics::{parse_block, parse_head, ElementHead, El
 use audiodec_core::decoders::aac::ics::{
     parse_section_data, BandCodebooks, IcsInfo, WindowSequence, MAX_GROUPS,
 };
+use audiodec_core::decoders::aac::imdct::imdct;
 use audiodec_core::decoders::aac::pns::{substitute, PnsState};
 use audiodec_core::decoders::aac::scf::parse_scalefactors;
 use audiodec_core::decoders::aac::scf::NOISE_HCB;
@@ -212,6 +213,7 @@ use audiodec_core::decoders::aac::stereo::apply_ms;
 use audiodec_core::decoders::aac::tns::{
     apply, reflection_coef, TnsFilter, TnsInfo, MAX_TNS_FILTERS,
 };
+use audiodec_core::decoders::aac::window;
 
 #[test]
 fn bit_reader_is_msb_first() {
@@ -997,4 +999,132 @@ fn real_frames_tns_apply_keeps_out_of_range_samples() {
         }
     }
     assert!(applied > 0, "样本里应当至少有一帧带 TNS");
+}
+
+// ---- S4：IMDCT ----
+
+fn imdct_direct<const M: usize>(input: &[f32; M], out: &mut [f32]) {
+    // 定义式直接算（f64），用来验证快速算法
+    for (n, slot) in out.iter_mut().enumerate() {
+        let mut acc = 0.0f64;
+        for (k, &x) in input.iter().enumerate() {
+            let theta = (core::f64::consts::PI / M as f64)
+                * (k as f64 + 0.5)
+                * (n as f64 + 0.5 + M as f64 / 2.0);
+            acc += f64::from(x) * theta.cos();
+        }
+        *slot = acc as f32;
+    }
+}
+
+#[test]
+fn imdct_long_matches_definition() {
+    let mut state = 0x1234_5678u32;
+    let input: [f32; 1024] = core::array::from_fn(|_| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 8) as f32 / 8_388_608.0) - 1.0
+    });
+    let mut fast = [0.0f32; 2048];
+    imdct(&input, &mut fast).expect("长窗 IMDCT");
+    let mut direct = [0.0f32; 2048];
+    imdct_direct(&input, &mut direct);
+    let mut worst = 0.0f32;
+    for i in 0..2048 {
+        worst = worst.max((fast[i] - direct[i]).abs());
+    }
+    assert!(worst < 2e-4, "长窗 IMDCT 与定义式的最大差 {worst}");
+}
+
+#[test]
+fn imdct_short_matches_definition() {
+    let mut state = 0x2468_ACE0u32;
+    let input: [f32; 128] = core::array::from_fn(|_| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 8) as f32 / 8_388_608.0) - 1.0
+    });
+    let mut fast = [0.0f32; 256];
+    imdct(&input, &mut fast).expect("短窗 IMDCT");
+    let mut direct = [0.0f32; 256];
+    imdct_direct(&input, &mut direct);
+    let mut worst = 0.0f32;
+    for i in 0..256 {
+        worst = worst.max((fast[i] - direct[i]).abs());
+    }
+    assert!(worst < 2e-4, "短窗 IMDCT 与定义式的最大差 {worst}");
+}
+
+/// 正向 MDCT-IV（f64 定义式，仅测试用），带 sine 分析窗。`x` 长 `2M`，`out` 长 `M`。
+fn mdct_direct<const M: usize>(x: &[f32], out: &mut [f32]) {
+    for (k, slot) in out.iter_mut().enumerate().take(M) {
+        let mut s = 0.0f64;
+        for (n, &v) in x.iter().enumerate().take(2 * M) {
+            let w = ((n as f64 + 0.5) * std::f64::consts::PI / (2.0 * M as f64)).sin();
+            let c = (std::f64::consts::PI / M as f64
+                * (n as f64 + 0.5 + M as f64 / 2.0)
+                * (k as f64 + 0.5))
+                .cos();
+            s += v as f64 * w * c;
+        }
+        *slot = s as f32;
+    }
+}
+
+/// TDAC：两帧正向 MDCT → IMDCT → 加窗 → 重叠相加，重叠段必须还原原信号。
+#[test]
+fn overlap_add_reconstructs_signal_through_tdac() {
+    const M: usize = 1024;
+    let mut seed = 0x2545_f491u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) as f32 / 8_388_608.0) - 1.0
+    };
+    let x: Vec<f32> = (0..3 * M).map(|_| next()).collect();
+
+    let mut ov = window::Overlap::new();
+    let mut rec = vec![0.0f32; 2 * M];
+    for f in 0..2 {
+        let src = &x[f * M..f * M + 2 * M];
+        let mut spec = vec![0.0f32; M];
+        mdct_direct::<M>(src, &mut spec);
+        let mut td = vec![0.0f32; 2 * M];
+        imdct(&spec, &mut td).expect("IMDCT");
+        window::apply(window::Shape::Sine, window::Shape::Sine, &mut td).expect("加窗");
+        let mut out = vec![0.0f32; M];
+        ov.push_long(&td, &mut out).expect("重叠相加");
+        rec[f * M..f * M + M].copy_from_slice(&out);
+    }
+    // IMDCT 定义式不含 2/M 归一化，这里按标准合成式补上；重叠段 [M, 2M) 才完全还原。
+    let scale = 2.0 / M as f32;
+    let worst = (M..2 * M)
+        .map(|i| ((rec[i] * scale) - x[i]).abs())
+        .fold(0.0f32, f32::max);
+    // 实测最坏 2.7e-7（f32 舍入），留一个量级余量。
+    assert!(worst < 1e-5, "TDAC 还原误差 {worst}");
+}
+
+/// `EightShort` 的 8×256 按 128 步叠加：中段两窗相加、末 128 点溢到下一帧。
+#[test]
+fn overlap_add_short_chains_eight_windows() {
+    let mut ov = window::Overlap::new();
+    let mut out = vec![0.0f32; window::FRAME_LEN];
+    let ones = vec![1.0f32; 8 * 256];
+    ov.push_short(&ones, &mut out).expect("短窗叠加");
+    assert!(
+        out[..128].iter().all(|&v| (v - 1.0).abs() < 1e-6),
+        "首 128 点只有第 1 窗"
+    );
+    assert!(
+        out[128..].iter().all(|&v| (v - 2.0).abs() < 1e-6),
+        "中段都是两窗相加"
+    );
+    let zeros = vec![0.0f32; 8 * 256];
+    ov.push_short(&zeros, &mut out).expect("短窗叠加");
+    assert!(
+        out[..128].iter().all(|&v| (v - 1.0).abs() < 1e-6),
+        "上一帧末 128 点应叠加进来"
+    );
+    assert!(
+        out[128..].iter().all(|&v| v.abs() < 1e-6),
+        "其余位置不应残留"
+    );
 }
