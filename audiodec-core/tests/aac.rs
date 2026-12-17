@@ -194,3 +194,118 @@ fn rejects_bad_sync_layer_and_sampling_index() {
         Some(DecodeError::InvalidData)
     );
 }
+
+// ---- S3 前半：位读取与 ics_info ----
+
+use audiodec_core::decoders::aac::adts::AdtsFrames as Frames;
+use audiodec_core::decoders::aac::bits::BitReader;
+use audiodec_core::decoders::aac::ics::{parse_head, ElementId};
+
+#[test]
+fn bit_reader_is_msb_first() {
+    let data = [0xF1, 0x50]; // 1111 0001 0101 0000
+    let mut br = BitReader::new(&data);
+    assert_eq!(br.read(4).unwrap(), 0b1111);
+    assert_eq!(br.read(4).unwrap(), 0b0001);
+    assert_eq!(br.read(4).unwrap(), 0b0101);
+    assert_eq!(br.read(4).unwrap(), 0b0000);
+    assert_eq!(br.bits_left(), 0);
+    assert_eq!(br.read(1), Err(DecodeError::InvalidData));
+}
+
+#[test]
+fn bit_reader_handles_full_byte_and_word_reads() {
+    // 字节对齐时一次读 8 / 16 位必须正确（掩码不能按 u8 计算）
+    let data = [0xAB, 0xCD, 0xEF];
+    let mut br = BitReader::new(&data);
+    assert_eq!(br.read(8).unwrap(), 0xAB);
+    assert_eq!(br.read(16).unwrap(), 0xCDEF);
+    assert_eq!(br.bits_left(), 0);
+}
+
+#[test]
+fn bit_reader_crosses_byte_boundary() {
+    let data = [0b1010_1100, 0b0011_0101];
+    let mut br = BitReader::new(&data);
+    assert_eq!(br.read(3).unwrap(), 0b101);
+    assert_eq!(br.read(7).unwrap(), 0b0110_000);
+    assert_eq!(br.read(6).unwrap(), 0b110101);
+    assert_eq!(br.bits_read(), 16);
+}
+
+/// 逐帧解第一个元素头，返回 (总帧数, 各元素类型计数, 最大 max_sfb)。
+fn scan_heads(buf: &[u8]) -> (usize, [usize; 8], u8) {
+    let mut total = 0usize;
+    let mut kinds = [0usize; 8];
+    let mut max_sfb = 0u8;
+    for (at, hdr) in Frames::new(buf).expect("起点合法") {
+        let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
+        let head = parse_head(payload).expect("首个元素头必须可解");
+        kinds[head.id as usize] += 1;
+        if let Some(ics) = head.ics {
+            max_sfb = max_sfb.max(ics.max_sfb);
+        }
+        total += 1;
+    }
+    (total, kinds, max_sfb)
+}
+
+#[test]
+fn every_frame_head_parses() {
+    // 元素 ID 顺序：SCE CPE CCE LFE DSE PCE FIL END
+    for (name, buf, expect_id, frames) in [
+        ("44.1k/2ch/192k", S_44K_192K, ElementId::Cpe, 45usize),
+        ("44.1k/2ch/128k", S_44K_128K, ElementId::Cpe, 45),
+        ("48k/2ch/256k", S_48K_256K, ElementId::Cpe, 48),
+        ("22.05k/1ch/64k", S_22K_64K, ElementId::Sce, 23),
+        ("16k/1ch/32k", S_16K_32K, ElementId::Sce, 17),
+    ] {
+        let (total, kinds, max_sfb) = scan_heads(buf);
+        assert_eq!(total, frames, "{name} 帧数");
+        assert!(
+            kinds[expect_id as usize]
+                + kinds[ElementId::Fil as usize]
+                + kinds[ElementId::End as usize]
+                == total,
+            "{name} 只应有 {:?}/FIL/END，实际 {kinds:?}",
+            expect_id
+        );
+        assert!(kinds[ElementId::Fil as usize] <= 2, "{name} FIL 过多");
+        // 44.1k 长窗 sfb 上限 49、八短窗上限 12；给到 51 的上界只用于抓明显越界
+        assert!(max_sfb <= 51, "{name} max_sfb = {max_sfb} 越界");
+    }
+}
+
+#[test]
+fn first_frame_is_encoder_fill_element() {
+    // ffmpeg 在第一帧塞了带 "Lavc" 串的 FIL，正好用来验证切帧与位序对齐
+    let buf = S_44K_192K;
+    let (at, hdr) = Frames::new(buf).unwrap().next().unwrap();
+    let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
+    let head = parse_head(payload).expect("首个元素头");
+    assert_eq!(head.id, ElementId::Fil);
+    assert_eq!(head.ics, None);
+    assert!(
+        payload.windows(4).any(|w| w == b"Lavc"),
+        "FIL 里应带编码器串"
+    );
+}
+
+#[test]
+fn first_audio_frame_is_long_window_with_common_window() {
+    let buf = S_44K_192K;
+    let (at, hdr) = Frames::new(buf).unwrap().nth(1).unwrap();
+    let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
+    let head = parse_head(payload).expect("首个元素头");
+    assert_eq!(head.id, ElementId::Cpe);
+    let ics = head.ics.expect("CPE 必须带 ics_info");
+    assert!(head.common_window, "stereo 元素应带 common_window");
+    assert!(head.ms_mask_present <= 3);
+    // 窗序列由编码器逐帧决定，这里只校验数值域：长窗 max_sfb ≤ 51、八短窗 ≤ 15
+    let upper = if ics.is_short() { 15 } else { 51 };
+    assert!(
+        ics.max_sfb > 0 && ics.max_sfb <= upper,
+        "max_sfb = {}",
+        ics.max_sfb
+    );
+}

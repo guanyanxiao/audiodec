@@ -1,3 +1,5 @@
-//! AAC-LC 解码器（M3.5）。当前只到容器层：ADTS 切帧与头解析。
+//! AAC-LC 解码器（M3.5）。当前到语法元素头：ADTS 切帧 + `ics_info`。
 
 pub mod adts;
+pub mod bits;
+pub mod ics;
