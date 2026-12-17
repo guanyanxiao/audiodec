@@ -52,7 +52,10 @@ fuzz_target!(|data: &[u8]| {
                 break;
             }
         }
-        assert!(total <= MAX_SAMPLES, "输出样点超限（{total}），疑似无终止条件");
+        assert!(
+            total <= MAX_SAMPLES,
+            "输出样点超限（{total}），疑似无终止条件"
+        );
     }
 
     // 三条换算路径都要走到（02 C-05）。

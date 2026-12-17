@@ -1,0 +1,6 @@
+# 参考对拍样本表：路径 <TAB> 声道数。仅列正常样本（畸形样本走语法层测试，不参与 PCM 对拍）。
+audiodec-core/tests/data/aac/aac_44100_2_192k.aac	2
+audiodec-core/tests/data/aac/aac_44100_2_128k.aac	2
+audiodec-core/tests/data/aac/aac_48000_2_256k.aac	2
+audiodec-core/tests/data/aac/aac_22050_1_64k.aac	1
+audiodec-core/tests/data/aac/aac_16000_1_32k.aac	1

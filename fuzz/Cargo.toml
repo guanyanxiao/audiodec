@@ -41,5 +41,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "aac_decode"
+path = "fuzz_targets/aac_decode.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

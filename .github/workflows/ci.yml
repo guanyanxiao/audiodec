@@ -56,6 +56,36 @@ jobs:
       - name: mp3bitexact
         run: cargo run -q -p audiodec --example mp3bitexact -- fuzz/seeds/mp3_decode
 
+  # docs/09 C-30 第 7 项第 1 目：位流与侧信息层零容差（快照回归；正确性依据是一次性对参考实现的核定）
+  aac-stage-exact:
+    name: aac stage-exact (C-30 7.1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: stage snapshot
+        run: cargo test -p audiodec-core --test aac_stage_golden
+
+  # docs/09 C-30 第 7 项第 2 目：变换层 PCM 判据（现编参考实现，逐采样对拍）
+  # 第三方源码只落在 /tmp/aacref，不进仓库、不进产物；仓库里只有本仓自己的脚本与代码。
+  aac-pcm-tol:
+    name: aac pcm tolerance (C-30 7.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/aacref
+          key: aacref-n7.1-${{ hashFiles('tools/aacref/build_ffmpeg.sh') }}
+      - name: build reference and compare PCM
+        run: bash tools/aacref/run_pcm_tol.sh
+
 # 待 M2/M3 接入（当前无解码代码，先不建红门禁）：
 #   - fuzz 短跑（每 target 2 CPU 分钟，docs/03 8.2）
 #   - 基准回归（吞吐 -15% / 常驻 +20%，docs/03 7.2）
