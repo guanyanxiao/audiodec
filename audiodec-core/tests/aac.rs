@@ -199,8 +199,12 @@ fn rejects_bad_sync_layer_and_sampling_index() {
 
 use audiodec_core::decoders::aac::adts::AdtsFrames as Frames;
 use audiodec_core::decoders::aac::bits::BitReader;
-use audiodec_core::decoders::aac::ics::parse_section_data;
+use audiodec_core::decoders::aac::huffman::{decode_sf_symbol, sf_codeword};
 use audiodec_core::decoders::aac::ics::{parse_head, ElementId};
+use audiodec_core::decoders::aac::ics::{
+    parse_section_data, BandCodebooks, IcsInfo, WindowSequence, MAX_GROUPS,
+};
+use audiodec_core::decoders::aac::scf::parse_scalefactors;
 use audiodec_core::decoders::aac::sfb;
 
 #[test]
@@ -457,5 +461,123 @@ fn real_frames_have_valid_sections() {
             bands_total += max * groups;
         }
         assert!(bands_total > 0, "{name} 应至少解出一个带");
+    }
+}
+
+#[test]
+fn scalefactor_codebook_roundtrip() {
+    // 121 个码字逐一自编码再自解码，确保表与解码器互不矛盾
+    for symbol in 0..=120u8 {
+        let (code, len) = sf_codeword(symbol).expect("每个符号都应有码字");
+        let mut bits = BitWriter::new();
+        bits.write(code, len);
+        let buf = bits.finish();
+        let mut br = BitReader::new(&buf);
+        assert_eq!(decode_sf_symbol(&mut br), Ok(symbol), "符号 {symbol}");
+        assert_eq!(br.bits_read(), usize::from(len), "符号 {symbol} 码长");
+    }
+}
+
+#[test]
+fn scalefactor_zero_delta_keeps_gain_minus_100() {
+    // global_gain=100，唯一一带 delta=0（符号 60）→ 增益 100，sfo=0
+    let (code, len) = sf_codeword(60).expect("符号 60");
+    let mut bits = BitWriter::new();
+    bits.write(code, len);
+    let buf = bits.finish();
+    let ics = IcsInfo {
+        window_sequence: WindowSequence::OnlyLong,
+        window_shape: false,
+        max_sfb: 1,
+        scale_factor_grouping: 0,
+    };
+    let mut cb: BandCodebooks = [[0u8; sfb::MAX_SFB_LONG]; MAX_GROUPS];
+    cb[0][0] = 11;
+    let mut br = BitReader::new(&buf);
+    let scf = parse_scalefactors(&mut br, &ics, &cb, 100).expect("合法比例因子");
+    assert_eq!(scf.sfo[0][0], 0);
+}
+
+#[test]
+fn scalefactor_out_of_range_rejected() {
+    // global_gain=255 再加最小正 delta 也会越界（05 T42）
+    let (code, len) = sf_codeword(120).expect("符号 120");
+    let mut bits = BitWriter::new();
+    bits.write(code, len);
+    let buf = bits.finish();
+    let ics = IcsInfo {
+        window_sequence: WindowSequence::OnlyLong,
+        window_shape: false,
+        max_sfb: 1,
+        scale_factor_grouping: 0,
+    };
+    let mut cb: BandCodebooks = [[0u8; sfb::MAX_SFB_LONG]; MAX_GROUPS];
+    cb[0][0] = 11;
+    let mut br = BitReader::new(&buf);
+    assert_eq!(
+        parse_scalefactors(&mut br, &ics, &cb, 255).err(),
+        Some(DecodeError::InvalidData)
+    );
+}
+
+#[test]
+fn real_frames_scalefactors_in_range() {
+    for (name, buf) in [
+        ("44.1k/2ch/192k", S_44K_192K),
+        ("44.1k/2ch/128k", S_44K_128K),
+        ("48k/2ch/256k", S_48K_256K),
+        ("22.05k/1ch/64k", S_22K_64K),
+        ("16k/1ch/32k", S_16K_32K),
+    ] {
+        let mut bands = 0usize;
+        for (at, hdr) in Frames::new(buf).expect("起点合法") {
+            let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
+            let head = parse_head(payload, hdr.sampling_index).expect("元素头");
+            let ics = match head.ics {
+                Some(ics) => ics,
+                None => continue,
+            };
+            let scf = head.scf.expect("必须解出比例因子");
+            let max = usize::from(ics.max_sfb);
+            for group in scf.sfo.iter().take(ics.window_groups()) {
+                for value in group.iter().take(max) {
+                    // 普通带 sfo = 增益-100 ∈ [-100,155]；噪声/强度带另有裁剪区间
+                    assert!((-255..=155).contains(value), "{name} 比例因子 {value} 越界");
+                }
+            }
+            bands += max * ics.window_groups();
+        }
+        assert!(bands > 0, "{name} 应至少解出一个带");
+    }
+}
+
+/// 测试用位写入器（MSB 先出），只服务于码字回环与构造用例。
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit: usize,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit: 0,
+        }
+    }
+
+    fn write(&mut self, value: u32, len: u8) {
+        for shift in (0..len).rev() {
+            let bit = ((value >> shift) & 1) as u8;
+            if self.bit % 8 == 0 {
+                self.bytes.push(0);
+            }
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= bit << (7 - self.bit % 8);
+            self.bit += 1;
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
     }
 }

@@ -198,6 +198,8 @@ pub struct ElementHead {
     pub global_gain: Option<u8>,
     /// 首个声道的 `section_data()` 结果。
     pub sections: Option<BandCodebooks>,
+    /// 首个声道的比例因子。
+    pub scf: Option<super::scf::ScaleFactors>,
 }
 
 /// 解 `raw_data_block` 开头的第一个元素，直到 `ics_info()` 为止。
@@ -224,6 +226,7 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
         ics: None,
         global_gain: None,
         sections: None,
+        scf: None,
     };
     match id {
         ElementId::Sce | ElementId::Lfe => {
@@ -231,7 +234,11 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
             let gain = br.read(8)? as u8;
             let ics = IcsInfo::parse(&mut br)?;
             head.global_gain = Some(gain);
-            head.sections = Some(sections_for(&mut br, &ics, sampling_index)?);
+            let sections = sections_for(&mut br, &ics, sampling_index)?;
+            head.scf = Some(super::scf::parse_scalefactors(
+                &mut br, &ics, &sections, gain,
+            )?);
+            head.sections = Some(sections);
             head.ics = Some(ics);
         }
         ElementId::Cpe => {
@@ -255,13 +262,21 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
                 }
                 let gain = br.read(8)? as u8;
                 head.global_gain = Some(gain);
-                head.sections = Some(sections_for(&mut br, &ics, sampling_index)?);
+                let sections = sections_for(&mut br, &ics, sampling_index)?;
+                head.scf = Some(super::scf::parse_scalefactors(
+                    &mut br, &ics, &sections, gain,
+                )?);
+                head.sections = Some(sections);
                 head.ics = Some(ics);
             } else {
                 let gain = br.read(8)? as u8;
                 let ics = IcsInfo::parse(&mut br)?;
                 head.global_gain = Some(gain);
-                head.sections = Some(sections_for(&mut br, &ics, sampling_index)?);
+                let sections = sections_for(&mut br, &ics, sampling_index)?;
+                head.scf = Some(super::scf::parse_scalefactors(
+                    &mut br, &ics, &sections, gain,
+                )?);
+                head.sections = Some(sections);
                 head.ics = Some(ics);
             }
         }
