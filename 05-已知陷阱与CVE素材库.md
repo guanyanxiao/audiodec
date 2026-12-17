@@ -510,6 +510,42 @@
 - 必守：跨实现对拍先做"符号归一"；归一后仍要区分"仅 `±0.0` 差异""1 ulp 差异"与"结构性差异"，不许混成一个"差异数"。
 - 关联：AAC、bit-exact 对拍、MS、PNS。
 
+### T74 TNS 位宽分档：`n_filt`/`length`/`order` 随窗类型变，`coef_res` 每窗只读一次 `[S]`
+
+- 现象：按固定 2/6/5 位读，八短窗（`n_filt` 1 位、`length` 4 位、`order` 3 位）整段错位；把 `coef_res` 当成"每个滤波器读一次"也会错位。
+- 依据：`tns_data()` 的位宽随 `is8` 切换；`coef_res` 在**每个窗的滤波器列表开头**读一次，该窗所有滤波器共用，系数位宽 = `3 + coef_res - coef_compress`。
+- 必守：四个位宽参数（`n_filt`、`length`、`order`、系数）全部按窗类型分档；`order == 0` 时不读方向与压缩位。
+- 关联：AAC、TNS、位失同步。
+
+### T75 TNS 阶数上限只管"最大阶"，不判系数值 `[V]`
+
+- 现象：见 T71。上限本身是分档的：AAC-LC 长窗 12、短窗 7（MAIN/SSR 另有更大上限）。
+- 实测：FFmpeg `tns_max_order` 分支与 FAAD2 `TNS_MAX_ORDER` 分档一致；`order` 超限即 `InvalidData` 是本仓唯一保留的 TNS 语法校验。
+- 必守：`order > max_order` 判错；`coef_compress`/方向位不设额外限制；`coefs` 数组容量取长窗上限（12），短窗够用。
+- 关联：AAC、TNS、上限。
+
+### T76 TNS 系数表"分歧"是**符号折叠**，不是实现分歧；且可用公式代替常量表 `[V]`
+
+- 现象：FFmpeg 的 `ff_tns_tmp2_map` 与 FAAD2 的 `tns_coef_0_3/…` 逐值互为相反数，看起来像两家对规范理解不同。
+- 实测：FFmpeg 在 Levinson 入口就把反射系数取反（`lpc_functions.h` 里 `r = -autoc[i]`），而表本身已取反，两次取反抵消；FAAD2 直接 `a[m] = tmp2[m-1]`。三源（FFmpeg / FAAD2 / Symphonia）解出的 LPC 语义一致。
+- 更强的一点：系数不是"表"，而是**量化角的正弦**——正值除 `base-0.5`、负值除 `base+0.5`（按 π/2 归一），`base` 由 `coef_res` 决定（3 位 → 4、4 位 → 8）；符号位是**传输的最高位**，按补码还原（`coef_compress` 后符号位随位宽前移）。Symphonia 就这么算，且与 FAAD2 的四张表逐项一致。
+- 必守：本仓按公式生成，不落第三方常量表（避免搬运数据）；改公式前先用四张表（0_3 / 0_4 / 1_3 / 1_4）逐项校验。
+- 关联：AAC、TNS、Levinson、表数据来源。
+
+### T77 TNS 应用：区间受 `max_tns_sfb` 钳制，滤波器状态等价于零初始化 `[V]`
+
+- 现象：区间两端若不按每采样率的 `max_tns_sfb` 与 `max_sfb` 双向钳制，会把最后几个带也滤掉（典型 16 kHz 长窗带数 43、上限 42，最后一个带不参与）。
+- 实测：FFmpeg `apply_tns` 用 `mmm = min(tns_max_bands, max_sfb)` 钳两端，再查 `swb_offset`；FAAD2/Symphonia 同构。三家都把循环写成 `j < min(m, order)`，即**从不读区间起点之前的样点**——与 FAAD2 显式零初始化状态数组等价。
+- 必守：`start = swb_offset[min(bottom, limit)]`、`end = swb_offset[min(top, limit)]`；`direction` 只改扫描方向（`start` 取 `end-1`、步长 -1），不改区间；区间为空直接跳过。
+- 关联：AAC、TNS、max_tns_sfb、滤波状态。
+
+### T78 TNS 的 LPC 递推加法顺序不同，结果会差几个 ulp `[V]`（对拍容差）
+
+- 现象：本仓按 FAAD2/Symphonia 的递推顺序（`b[i] = a[i] + k*a[m-i]`，成对覆盖）算 LPC，与 FFmpeg 的对称配对写法只在加法顺序上不同，LPC 系数差 ~1e-7（几个 ulp）。
+- 实测：22.05k / 16k 单声道带 TNS 的真实帧，解析参数（含 12 个系数、`coef_res`、方向、长度）与参考**零不一致**；把参考"TNS 前谱线"灌进本仓 `apply` 后与参考"TNS 后谱线"比：533 位完全相等、198 位在 1 ulp 内、293 位差 2–4 ulp（最大 1.5e-5，相对 3.7e-7）。
+- 必守：这类差异是浮点加法顺序导致，不是逻辑缺陷，不许为"对齐参考舍入"去改递推写法；IMDCT 之后再评估是否需要专门对齐（与 T67 同批处理）。
+- 关联：AAC、TNS、bit-exact 容差、Levinson 舍入。
+
 ## 第九编 检索关键词（与 06 联动）
 
 - 安全类：`CVE {format} decoder`、`oss-fuzz {lib} crash`、`integer overflow {format} decode`、`heap buffer overflow {format}`、`out of bounds read {format}`
@@ -527,6 +563,7 @@
 | v1.1 | 2026-12-16 | 全文 | 引入证据分级 `[V]/[I]/[U]`；**推翻 T20/T21**（帧头 code=0 是继承而非错误）；新增 T29-T38；原 8 条无法核实的 CVE/issue 降级 `[U]` 并保留行为；新增已核实 CVE 表（14 条 + 2 条间接）；新增 FLAC CRC 策略（T31/C-25） | C-09 C-12 C-19 C-25 |
 | v1.2 | 2026-12-16 | T5 | seek 误差上界区分"MP3 帧"与"采样帧"，补 MPEG-2/2.5 的 576 采样帧 | 外部审阅 P1 |
 | v1.3 | 2026-12-16 | T15 | 追加 T15-B：EXTENSIBLE `valid_bits < bits` 不得右移（MSB 左对齐，容器即满量程）；`valid_bits` 仅上报 | **09 C-26**（M1 实现期发现） |
+| v1.13 | 2026-12-17 | 第十编（新增 T74-T78）：TNS 全链路 | 位宽分档、阶数上限、系数"表分歧"实为符号折叠（并给出正弦公式替代常量表）、应用区间受 `max_tns_sfb` 钳制且状态零初始化、LPC 递推舍入差几个 ulp 的容差口径 | 真实样本 22.05k/16k 带 TNS 帧：解析参数零不一致、滤波后 533 位逐位相等、最大相对差 3.7e-7；FFmpeg n7.1 / FAAD2 2.11.4 / Symphonia 0.5.4 三源 |
 | v1.12 | 2026-12-17 | 第十编（新增 T68-T73） | 补录对齐链路上的六个坑：长窗 `ics_info` 是 11 位（含 `predictor_data_present`）、反量化增益就是 `2^(sfo/4)` 不许再 +100（错则整帧放大 `2^25`）、码本 3/4 符号位在码流里另读、TNS 全 1 压缩系数不许判错、帧首 FIL 与元素循环、对拍前先做符号归一 | 本仓 30 例测试 + 真实样本逐带位位置转储；FFmpeg n7.1 `aacdec.c`/`aacdec_proc_template.c` |
 | v1.11 | 2026-12-17 | 第十编（新增 T63-T67） | 补录频谱解码落地时的坑：escape 只属码本 11（12 是合法幅度）、escape 位宽取严格侧 `b ≤ 8`、短窗窗组不等长（`8/组数` 必错，真实样本 4+1+1+1+1 才暴露）、反量化大表要最短往返十进制 + `static`、`2^(k/4)` 与 `powf` 的 1 ulp 差异待对齐 | 本仓 30 例测试与真实样本；FFmpeg n7.1 `aacdec_proc_template.c`；FAAD2 2.11.4 `specrec.c` |
 | v1.10 | 2026-12-17 | 第十编（新增 T61/T62） | 补录频谱码本落地时的两个坑：最长码字不是 12 位（码本 3 达 16 位，按 12 位截断会解不出尾部码字）；以及两源核对口径——FFmpeg 向量表是反量化浮点需 `**(3/4)` 还原、FAAD 码本 7–11 只存幅度、escape 标记 64.0/12/16 需归一。11 本 1241 码字两源一致、Kraft=1 | 本仓回环测试；FFmpeg `aactab.c`；FAAD2 2.11.4 `hcb_1..11.h` |

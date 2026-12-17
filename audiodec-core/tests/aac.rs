@@ -209,6 +209,9 @@ use audiodec_core::decoders::aac::scf::parse_scalefactors;
 use audiodec_core::decoders::aac::scf::NOISE_HCB;
 use audiodec_core::decoders::aac::sfb;
 use audiodec_core::decoders::aac::stereo::apply_ms;
+use audiodec_core::decoders::aac::tns::{
+    apply, reflection_coef, TnsFilter, TnsInfo, MAX_TNS_FILTERS,
+};
 
 #[test]
 fn bit_reader_is_msb_first() {
@@ -862,4 +865,136 @@ fn real_frames_spectrum_is_finite_and_not_silent() {
         }
         assert!(loud_elements > 0, "{name} 每帧都全零，解码链路没通");
     }
+}
+
+// ---- S3 后半：TNS 应用 ----
+
+#[test]
+fn tns_reflection_coef_follows_spec_quantization() {
+    // 规范把系数定义成**量化角的正弦**：3 位步长 π/14、4 位步长 π/30，
+    // 正值除 `base-0.5`、负值除 `base+0.5`（都按 π/2 归一）。这里抽查四个象限（05 T76）。
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
+    assert!(near(reflection_coef(0, false, false), 0.0));
+    assert!(near(reflection_coef(1, false, false), 0.433_883_74));
+    assert!(near(reflection_coef(3, false, false), 0.974_927_9));
+    assert!(near(reflection_coef(4, false, false), -0.984_807_7));
+    assert!(near(reflection_coef(7, false, false), -0.342_020_15));
+    assert!(near(reflection_coef(1, true, false), 0.207_911_69));
+    assert!(near(reflection_coef(8, true, false), -0.995_734_2));
+    // 压掉最高位后位宽变窄，符号位落在**传输的最高位**上
+    assert!(near(reflection_coef(1, false, true), 0.433_883_74));
+    assert!(near(reflection_coef(2, false, true), -0.642_787_6));
+}
+
+#[test]
+fn tns_apply_filters_band_range_with_hand_computed_recursion() {
+    // 长窗、16k：单滤波器覆盖 5 个带、阶数 1，滤波区间与递推都能手算。
+    // 区间外必须一位不动，方向决定从哪一端开始（05 T77）。
+    let si = 8u8;
+    let num_swb = sfb::num_swb(si, false).expect("swb 数");
+    let offsets = sfb::offsets(si, false).expect("swb 表");
+    let ics = IcsInfo {
+        window_sequence: WindowSequence::OnlyLong,
+        window_shape: false,
+        max_sfb: num_swb as u8,
+        scale_factor_grouping: 0,
+    };
+    let k = reflection_coef(1, false, false);
+    let mut filter = TnsFilter {
+        length: 5,
+        order: 1,
+        coefs: [1; 12],
+        ..TnsFilter::default()
+    };
+    let mut info = TnsInfo {
+        filters: [[TnsFilter::default(); MAX_TNS_FILTERS]; 8],
+        counts: [0; 8],
+        coef_res: [false; 8],
+    };
+    info.counts[0] = 1;
+    info.filters[0][0] = filter;
+
+    // 规范 max_tns_sfb(16 kHz, 长窗) = 42：带数 43，最后一个带不参与 TNS
+    let limit = 42usize;
+    assert!(num_swb > limit, "本用例依赖上限低于带数");
+    let start = offsets[num_swb - 5] as usize;
+    let end = offsets[limit] as usize;
+    let source: [f32; 1024] = core::array::from_fn(|i| (i as f32) * 0.5 - 7.0);
+
+    for direction in [false, true] {
+        filter.direction = direction;
+        info.filters[0][0] = filter;
+        let mut spec = source;
+        apply(&info, &ics, si, &mut spec).expect("TNS 可应用");
+
+        let mut want = source;
+        let mut idx = if direction {
+            end as isize - 1
+        } else {
+            start as isize
+        };
+        let inc = if direction { -1 } else { 1 };
+        let mut prev = 0.0f32;
+        for m in 0..(end - start) {
+            let cur = idx as usize;
+            let y = source[cur] - prev * k;
+            want[cur] = y;
+            prev = y;
+            idx += inc;
+            assert!(m < end - start);
+        }
+        for i in 0..1024 {
+            assert_eq!(spec[i], want[i], "第 {i} 位不符（direction={direction}）");
+        }
+    }
+}
+
+#[test]
+fn real_frames_tns_apply_keeps_out_of_range_samples() {
+    // 真实帧上跑一遍：不得 panic、不得出 NaN/Inf，滤波器区间外的样点必须原样保留
+    // （本仓没有可供第三方对照的 TNS 输出数据，这一条是自洽性下限）。
+    let mut applied = 0usize;
+    for (_, buf) in real_samples() {
+        for (el, si) in all_elements(buf) {
+            let Some(ics) = el.ics else { continue };
+            let Some(tns) = el.tns else { continue };
+            if !tns.counts.iter().any(|&c| c > 0) {
+                continue;
+            }
+            let source = el.spec.expect("谱线");
+            let mut spec = source;
+            apply(&tns, &ics, si, &mut spec).expect("TNS 可应用");
+            assert!(spec.iter().all(|v| v.is_finite()), "TNS 输出必须有限");
+            applied += 1;
+
+            let short = ics.is_short();
+            let offsets = sfb::offsets(si, short).expect("swb 表");
+            let num_swb = sfb::num_swb(si, short).expect("swb 数");
+            let limit = num_swb.min(usize::from(ics.max_sfb));
+            let windows = if short { 8 } else { 1 };
+            let mut inside = vec![false; 1024];
+            for w in 0..windows {
+                let mut bottom = num_swb;
+                for filter in tns.filters[w].iter().take(usize::from(tns.counts[w])) {
+                    let filter = *filter;
+                    let top = bottom;
+                    bottom = top.saturating_sub(usize::from(filter.length));
+                    if filter.order == 0 {
+                        continue;
+                    }
+                    let s = w * 128 + offsets[bottom.min(limit)] as usize;
+                    let e = w * 128 + offsets[top.min(limit)] as usize;
+                    for slot in inside.iter_mut().take(e).skip(s) {
+                        *slot = true;
+                    }
+                }
+            }
+            for (i, flag) in inside.iter().enumerate() {
+                if !flag {
+                    assert_eq!(spec[i], source[i], "区间外第 {i} 位被改动");
+                }
+            }
+        }
+    }
+    assert!(applied > 0, "样本里应当至少有一帧带 TNS");
 }

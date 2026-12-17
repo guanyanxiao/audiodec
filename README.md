@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 进行到比例因子解码。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
+当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍），下一步 IMDCT 与整帧 bit-exact。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
 
 FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **bit-exact**：36 个码流 × 逐字节比对 **36/36 全等**。覆盖 8/16/24 bit、1/2/6 声道、`-0`/`-5`/`-8 -e -p -l 12` 三档、blocksize 16 与 4608、带与不带 SEEKTABLE、静音/满量程交替/低幅 16 bit/白噪/正弦。
@@ -29,7 +29,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **AAC 目前只有容器层**：能识别 ADTS 并按 09 C-30 的语义切帧，解码器尚未实现（M3.5 进行中），`open()` 返回 `UNSUPPORTED`；ADIF 的异常语义待实测核定。M3.5 完成后 AAC-LC 的 seek 误差 ≤1024 采样帧（48kHz 下 ≈21.3ms）。HE-AAC（SBR/PS）一律拒绝。
 - **FLAC 的大块 × 多声道组合会被拒绝**：`blocksize × channels` 超出预算表时 `open()` 返回 `UNSUPPORTED`，不静默降级。
 - **FLAC 20 bit 暂无参考对拍样本**：本机可用的 `flac 1.3.3` 不接受 `--bps=20`，该位深目前由单测覆盖（样本在内部一律左对齐到 32 bit），待 `flac 1.4+` 环境补逐字节对拍。
-- **FLAC fuzz 预算**：M2 出口要求 24 CPU 小时，当前 **100829s**（已满足），逐次记录见 `fuzz/fuzz_budget.tsv`；全项目 G4 累计 230508s / 259200s（88.9%）。
+- **FLAC fuzz 预算**：M2 出口要求 24 CPU 小时，当前 **100829s**（已满足），逐次记录见 `fuzz/fuzz_budget.tsv`；全项目 G4 累计 262917s / 259200s（101.4%，第三批已入账）。
 - **不提供一次性解完全曲的接口**：请用循环 `read_*` + 固定缓冲。
 
 ## 集成约束
