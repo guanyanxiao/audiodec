@@ -5,3 +5,10 @@
 2026-12-16	wav_decode	云主机 Linux nightly-2026-12-15，4 进程并行段二	1244	4×311s 正常结束；12,042,961 次执行、零 crash、零 artifact；最大覆盖 338 edges / 1076 features
 2026-12-16	wav_decode	合计	3644	已达 M1 出口 ≥1 CPU 小时（3600s）要求，44s 余量
 2026-12-16	mp3_decode	云主机 Linux nightly，六种子语料冒烟 60s	60	16,896 次执行、零 crash、零 artifact、633 个新覆盖单元；峰值 RSS 396MB，未计入 M3 预算
+2026-12-17	mp3_decode	GitHub Actions run 49935746159（手动，旧代码 f807e1b）	0	作废：shard3 20 分钟、shard4 49 分钟均因 C-31 死循环超时失败，不计入配额
+2026-12-17	mp3_decode	GitHub Actions run 49935970420（schedule，旧代码 f807e1b）	0	作废：shard1 38 分钟、shard2 37 分钟、shard4 48 分钟均因同一死循环超时失败，不计入配额
+2026-12-17	mp3_decode	GitHub Actions run 49942017813 shard1/4（修复版 d3b537c）	3601	1,339,221 次执行、零 crash、零超时、零 artifact；new_units_added 3307
+2026-12-17	mp3_decode	GitHub Actions run 49942017813 shard2/4（修复版 d3b537c）	3601	973,096 次执行、零 crash、零超时、零 artifact；new_units_added 3227
+2026-12-17	mp3_decode	GitHub Actions run 49942017813 shard3/4（修复版 d3b537c）	3601	1,646,933 次执行、零 crash、零超时、零 artifact；new_units_added 3354
+2026-12-17	mp3_decode	GitHub Actions run 49942017813 shard4/4（修复版 d3b537c）	3601	1,425,660 次执行、零 crash、零超时、零 artifact；new_units_added 3260
+2026-12-17	mp3_decode	合计（M3 配额进度）	14404	4×3601s = 14404/43200 秒（33.3%）；本夜 new_units_added 合计 13148（非零），故不计入"连续 3 夜零新覆盖"夜数
