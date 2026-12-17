@@ -7,7 +7,7 @@
 use crate::error::DecodeError;
 
 /// 不带 CRC 的头长度。
-const HEADER_LEN: usize = 7;
+pub const HEADER_LEN: usize = 7;
 /// 带 CRC 的头长度。
 const HEADER_LEN_CRC: usize = 9;
 /// 每个 `raw_data_block` 的样点数。

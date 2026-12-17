@@ -5,6 +5,9 @@
 
 use alloc::vec;
 
+use crate::decoders::aac::adts::{
+    parse_header as parse_adts_header, HEADER_LEN as ADTS_HEADER_LEN,
+};
 use crate::decoders::mp3::{id3v2_len, parse_header, ID3_MAX_TAG};
 use crate::error::DecodeError;
 use crate::source::{AudioSource, SeekFrom};
@@ -61,7 +64,12 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
         b"fLaC" => Ok(Format::Flac),
         _ => {
             let head = head.get(..n).ok_or(DecodeError::Internal)?;
-            probe_mpeg_audio(src, head)
+            match probe_mpeg_audio(src, head) {
+                Ok(fmt) => Ok(fmt),
+                // ID3 前缀只由 MP3 判据处理：标签损坏就明确拒绝，不再猜 AAC。
+                Err(DecodeError::Unsupported) if head.get(..3) != Some(b"ID3") => probe_adts(src),
+                Err(e) => Err(e),
+            }
         }
     }
 }
@@ -117,4 +125,27 @@ fn frame_sync_at(src: &mut dyn AudioSource, offset: u64) -> Result<bool, DecodeE
         .get(usize::try_from(offset).map_err(|_| DecodeError::Internal)?..)
         .ok_or(DecodeError::Internal)?;
     Ok(parse_header(at).is_ok())
+}
+
+/// AAC 判据（09 C-30 第 7 项）：合法 ADTS 头，且**按首帧长度定位到的第二帧头也合法**。
+///
+/// 只认 `0xFFF` 会把随机二进制判成 AAC，故必须两帧；第二帧头落在 8KB 前瞻预算外
+/// （含单帧流）一律按判据不足返回 `Unsupported`，不用单帧头兜底（07 6.2、C-34）。
+fn probe_adts(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
+    let mut buf = vec![0u8; PROBE_WINDOW];
+    let got = src.peek(&mut buf).map_err(DecodeError::from_source)?;
+    let win = buf.get(..got).ok_or(DecodeError::Internal)?;
+    let Ok(first) = parse_adts_header(win) else {
+        return Err(DecodeError::Unsupported);
+    };
+    let Some(second) = win.get(first.frame_len..) else {
+        return Err(DecodeError::Unsupported);
+    };
+    if second.len() < ADTS_HEADER_LEN {
+        return Err(DecodeError::Unsupported);
+    }
+    match parse_adts_header(second) {
+        Ok(_) => Ok(Format::Aac),
+        Err(_) => Err(DecodeError::Unsupported),
+    }
 }

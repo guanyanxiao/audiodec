@@ -4,7 +4,7 @@
 //! 畸形样本在正常样本上做定点破坏，期望行为即 C-30 第 6 项第 1–4 条。
 
 use audiodec_core::decoders::aac::adts::{parse_header, AdtsFrames, AdtsHeader};
-use audiodec_core::DecodeError;
+use audiodec_core::{probe, AudioSource, BytesSource, DecodeError, Format};
 
 const S_44K_192K: &[u8] = include_bytes!("data/aac/aac_44100_2_192k.aac");
 const S_44K_128K: &[u8] = include_bytes!("data/aac/aac_44100_2_128k.aac");
@@ -1348,4 +1348,65 @@ fn real_frames_assemble_to_finite_pcm() {
     assert!(peak < 0.5, "峰值过大（疑似归一化错），实测 {peak}");
     let rms = (energy / (frames * 2 * frame::FRAME_SAMPLES) as f64).sqrt();
     assert!(rms > 1e-3 && rms < 1.0, "RMS 不合理：{rms}");
+}
+
+// ---- L5 探测层接入（09 C-30 第 7 项：必须叠加「连续两帧头都合法」）----
+
+fn adts_source(data: Vec<u8>) -> BytesSource {
+    BytesSource::new(std::sync::Arc::from(data))
+}
+
+#[test]
+fn probe_detects_adts_with_two_frames() {
+    let mut src = adts_source(S_44K_192K.to_vec());
+    assert_eq!(probe(&mut src).expect("识别 ADTS"), Format::Aac);
+    assert_eq!(src.position(), 0, "探测不得推进游标");
+}
+
+#[test]
+fn probe_accepts_every_real_sample() {
+    for (name, data) in [
+        ("44.1k/2ch/192k", S_44K_192K),
+        ("44.1k/2ch/128k", S_44K_128K),
+        ("48k/2ch/256k", S_48K_256K),
+        ("22.05k/1ch/64k", S_22K_64K),
+        ("16k/1ch/32k", S_16K_32K),
+    ] {
+        let mut src = adts_source(data.to_vec());
+        assert_eq!(probe(&mut src).expect(name), Format::Aac, "{name}");
+    }
+}
+
+#[test]
+fn probe_rejects_single_frame() {
+    // 只有一帧头 + 该帧字节：第二帧头不在流内，判据不足（不拿单帧头兜底）。
+    let hdr = parse_header(S_44K_192K).expect("首帧头");
+    let data = S_44K_192K[..hdr.frame_len].to_vec();
+    assert_eq!(data.len(), hdr.frame_len, "切出整一帧");
+    let mut src = adts_source(data);
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+}
+
+#[test]
+fn probe_rejects_header_when_second_frame_is_broken() {
+    // 第二帧的同步字被破坏：首帧头合法也不认。
+    let hdr = parse_header(S_44K_192K).expect("首帧头");
+    let mut data = S_44K_192K.to_vec();
+    data[hdr.frame_len] = 0x00;
+    let mut src = adts_source(data);
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+}
+
+#[test]
+fn probe_rejects_bare_sync_word() {
+    // 只有 0xFFF 同步字、字段撑不起合法头：不许当 AAC。
+    let mut src = adts_source(vec![0xFF, 0xF1, 0x50, 0x80, 0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+}
+
+#[test]
+fn probe_does_not_advance_on_failure() {
+    let mut src = adts_source(vec![0xFF, 0xF1, 0x50, 0x80, 0x00, 0x00, 0x00, 0x00]);
+    assert!(probe(&mut src).is_err());
+    assert_eq!(src.position(), 0, "失败后源位置必须与进入时一致");
 }
