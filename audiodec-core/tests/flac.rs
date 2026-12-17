@@ -403,6 +403,26 @@ fn mid_side_decorrelation() {
 }
 
 #[test]
+fn bps32_mid_side_side_channel_is_33_bits() {
+    // 32-bit 立体声：侧声道位宽 = bps + 1 = 33（RFC 9639 §9.2.2，T19）。
+    // M=0、S=4e9（超出 i32）→ L=2e9、R=-2e9。
+    let data = file(
+        vec![streaminfo_block(16, 16, 44_100, 2, 32, 16)],
+        &[frame(
+            frame_header(10, 7, 0, 16),
+            &[
+                subframe_constant(0, 32),
+                subframe_constant(4_000_000_000, 33),
+            ],
+        )],
+    );
+    let mut d = open(data);
+    let mut buf = [0i32; 32];
+    assert_eq!(d.read_i32(&mut buf).expect("读"), 32);
+    assert_eq!(&buf[..2], &[2_000_000_000, -2_000_000_000]);
+}
+
+#[test]
 fn left_side_decorrelation() {
     // 左/侧：ch0 = L = 100，ch1 = S = L-R = 30 → R = 70。
     let data = file(

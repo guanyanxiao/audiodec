@@ -355,11 +355,17 @@ fn rejects_out_of_scope_and_corrupt() {
     let bytes = build(b"RIFF", b"WAVE", &[(b"fmt ", fmt_pcm(1, 1, 8000, 16, 2))]);
     assert_eq!(open_err(bytes), DecodeError::InvalidData);
 
-    // chunk size 超出剩余字节（T17）：覆写 data 块自身的 size 字段。
+    // chunk size 超出剩余字节（T17）：非 data 块仍严判。
+    let mut bytes = wav(fmt_pcm(1, 1, 8000, 16, 2), data.clone());
+    bytes[16..20].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes()); // fmt 块 size
+    assert_eq!(open_err(bytes), DecodeError::InvalidData);
+
+    // `data` 块声明长度超出剩余字节：按文件尾钳制而不再拒绝（09 C-36，2026-12-17 裁定）。
     let mut bytes = wav(fmt_pcm(1, 1, 8000, 16, 2), data);
     let n = bytes.len();
     bytes[n - 8..n - 4].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
-    assert_eq!(open_err(bytes), DecodeError::InvalidData);
+    let d = open(bytes).expect("data 超长应按文件尾钳制");
+    assert_eq!(d.get_total_frames(), Some(2));
 }
 
 #[test]

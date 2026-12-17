@@ -126,12 +126,15 @@ impl WavDecoder {
             ]);
             let size64 = u64::from(size);
 
-            // T17：size 不得超过实际剩余字节。
-            if let Some(total) = file_len {
-                let here = src.position();
-                let remaining = total.saturating_sub(here);
-                if size64 > remaining {
-                    return Err(DecodeError::InvalidData);
+            // T17：size 不得超过实际剩余字节。`data` 块例外（09 C-36）：流式录音
+            // 常写 0xFFFFFFFF 或超出文件，按"到文件尾"钳制，与 ffmpeg/libsndfile 一致。
+            if id != b"data" {
+                if let Some(total) = file_len {
+                    let here = src.position();
+                    let remaining = total.saturating_sub(here);
+                    if size64 > remaining {
+                        return Err(DecodeError::InvalidData);
+                    }
                 }
             }
             let padded = size64.saturating_add(size64 & 1);

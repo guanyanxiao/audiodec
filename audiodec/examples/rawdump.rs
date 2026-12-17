@@ -31,7 +31,8 @@ fn main() -> Result<(), String> {
     decoder.open(Box::new(src)).map_err(|e| format!("{e:?}"))?;
 
     let pcm = decoder.get_pcm_format();
-    let shift = 32u32 - u32::from(pcm.bits_per_sample);
+    // float64 等 >32 bit 的源：shift 取 0，直接按位宽原样输出（F3）。
+    let shift = 32u32.saturating_sub(u32::from(pcm.bits_per_sample));
     let width = usize::from(pcm.bits_per_sample).div_ceil(8);
 
     let valid = if pcm.valid_bits == pcm.bits_per_sample {

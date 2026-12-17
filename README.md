@@ -17,7 +17,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 |---|---|---|---|
 | WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE | 完整 | RF64/BW64、RIFX、ALaw/µLaw、ADPCM、MP3-in-WAV |
 | FLAC | 原生 FLAC（RFC 9639） | 完整 | Ogg-FLAC、bps > 32 |
-| MP3 | MPEG-1/2/2.5 **Layer III** | 完整（帧对齐 seek） | Layer I/II、free-format 码率 |
+| MP3 | MPEG-1/2/2.5 **Layer III** | 解码完整（bit-exact 对拍） | 帧对齐 `seek`、坏帧重同步（M3 收尾，`seek` 现返回 `UNSUPPORTED`）、Layer I/II、free-format 码率 |
 | AAC | ADTS / **LC profile**（ADIF 待核） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接） | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装 |
 
 ## 已知限制（必须提前知道）
@@ -25,9 +25,13 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **不做整流校验**：不解 STREAMINFO 的 MD5（需两遍解码，与流式/内存预算冲突）。
 - **不做位深以外的音频处理**：不重采样、不改声道。位深/样本类型转换只经 `read_i16` / `read_i32` / `read_f32` 三条固定规则，`get_pcm_format()` 报的是**源原生格式**。
 - **位置单位统一为采样帧**：`seek`/`get_position`/`get_total_frames` 都是"帧"，`read_*` 返回交织样本元素数（声道数的整数倍）。
-- **有损格式的 seek 是帧对齐近似值**：MP3 误差 ≤1 个 MP3 帧（=1152 采样帧，44.1kHz 下 ≈26.1ms；MPEG-2/2.5 为 576 采样帧，≈52.2ms）；返回值是实际落点，不会越过请求位置。
+- **MP3 的 `seek` 与坏帧重同步尚未实现**：当前 `seek()` 返回 `UNSUPPORTED`、`get_total_frames()` 仅在 Xing/VBRI 存在时给出；遇到坏帧直接返回 `InvalidData` 而不尝试重同步（T23 口径待补齐）。这是 M3 收尾项，不是口径差异。
+- **有损格式的 seek 目标是帧对齐近似值**（实现后）：误差 ≤1 个 MP3 帧（=1152 采样帧，44.1kHz 下 ≈26.1ms；MPEG-2/2.5 为 576 采样帧，≈52.2ms）；返回值是实际落点，不会越过请求位置。
 - **AAC 尚未接入统一入口**：ADTS 切帧与 LC 整帧解码已可用（`decoders::aac::frame::FrameDecoder` 实测对拍通过），但 `open()` 仍返回 `UNSUPPORTED`，等 CI 双 job 与 fuzz 门禁齐了再接入；ADIF 的异常语义待实测核定。M3.5 完成后 AAC-LC 的 seek 误差 ≤1024 采样帧（48kHz 下 ≈21.3ms）。HE-AAC（SBR/PS）一律拒绝。
 - **FLAC 的大块 × 多声道组合会被拒绝**：`blocksize × channels` 超出预算表时 `open()` 返回 `UNSUPPORTED`，不静默降级。
+- **FLAC 32-bit 立体声走 33 位侧声道**：mid/left/right-side 的侧声道位宽 = bps+1 = 33（RFC 9639 §9.2.2），已支持并有单测；与真实 `flac -8 --lax` 样本逐字节对拍通过。
+- **WAV 的 `data` 长度超标按文件尾钳制**：流式（`0xFFFFFFFF`）或中断录音的 `data` 长度大于实际字节时，读到文件尾为止、`total_frames` 报实际帧数（09 C-36）；`fmt ` 等结构块仍按 T17 严判。
+- **构建基线 rustc 1.88**：`Cargo.toml` 声明 `rust-version = "1.88"`（1.87 因 `slice_as_chunks` 未稳定失败，1.88 全 workspace 实测通过）。
 - **FLAC 20 bit 暂无参考对拍样本**：本机可用的 `flac 1.3.3` 不接受 `--bps=20`，该位深目前由单测覆盖（样本在内部一律左对齐到 32 bit），待 `flac 1.4+` 环境补逐字节对拍。
 - **FLAC fuzz 预算**：M2 出口要求 24 CPU 小时，当前 **100829s**（已满足），逐次记录见 `fuzz/fuzz_budget.tsv`；全项目 G4 累计 262917s / 259200s（101.4%，第三批已入账）。
 - **不提供一次性解完全曲的接口**：请用循环 `read_*` + 固定缓冲。

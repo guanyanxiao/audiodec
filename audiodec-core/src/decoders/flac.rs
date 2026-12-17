@@ -23,6 +23,9 @@ const METADATA_MAX_BYTES: u64 = 1 << 20;
 const MAX_UNARY: u32 = 1 << 20;
 /// 单帧连续重同步次数上限（T23 口径：≤64KB 扫描）。
 const MAX_RESYNC: u32 = 64 * 1024;
+/// 单次位读取上限：32-bit 立体声的侧声道子帧位宽 = bps + 1 = 33（RFC 9639 §9.2.2，
+/// 05 T19）；累加器本就是 `u64`，放宽到 33 无副作用。
+const MAX_READ_BITS: u32 = 33;
 /// 连续 CRC-16 失败丢弃帧上限。
 const MAX_DROPPED: u32 = 32;
 /// 子帧内 LPC 阶数上限。
@@ -190,12 +193,12 @@ impl FrameBuf {
         Ok(true)
     }
 
-    /// 读 `n` 位无符号（`n ≤ 32`）。
+    /// 读 `n` 位无符号（`n ≤ MAX_READ_BITS`）。
     fn bits(&mut self, src: &mut dyn AudioSource, n: u32) -> Result<u64, DecodeError> {
         if n == 0 {
             return Ok(0);
         }
-        if n > 32 {
+        if n > MAX_READ_BITS {
             return Err(DecodeError::Internal);
         }
         let end = self
