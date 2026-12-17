@@ -12,3 +12,12 @@
 2026-12-17	mp3_decode	GitHub Actions run 49942017813 shard3/4（修复版 d3b537c）	3601	1,646,933 次执行、零 crash、零超时、零 artifact；new_units_added 3354
 2026-12-17	mp3_decode	GitHub Actions run 49942017813 shard4/4（修复版 d3b537c）	3601	1,425,660 次执行、零 crash、零超时、零 artifact；new_units_added 3260
 2026-12-17	mp3_decode	合计（M3 配额进度）	14404	4×3601s = 14404/43200 秒（33.3%）；本夜 new_units_added 合计 13148（非零），故不计入"连续 3 夜零新覆盖"夜数
+2026-12-17	mp3_decode	GitHub Actions run 49963179810 shard1/4（修复版 5bb6a55）	3601	1,622,847 次执行、零 crash、零超时、零 artifact；new_units_added 400
+2026-12-17	mp3_decode	GitHub Actions run 49963179810 shard2/4（修复版 5bb6a55）	3601	619,045 次执行、零 crash、零超时、零 artifact；new_units_added 261
+2026-12-17	mp3_decode	GitHub Actions run 49963179810 shard3/4（修复版 5bb6a55）	3601	1,240,366 次执行、零 crash、零超时、零 artifact；new_units_added 472
+2026-12-17	mp3_decode	GitHub Actions run 49963179810 shard4/4（修复版 5bb6a55）	3601	1,761,548 次执行、零 crash、零超时、零 artifact；new_units_added 472
+2026-12-17	mp3_decode	GitHub Actions run 49963202740 shard1/4（修复版 5bb6a55）	3601	1,152,713 次执行、零 crash、零超时、零 artifact；new_units_added 361
+2026-12-17	mp3_decode	GitHub Actions run 49963202740 shard2/4（修复版 5bb6a55）	3601	867,944 次执行、零 crash、零超时、零 artifact；new_units_added 374
+2026-12-17	mp3_decode	GitHub Actions run 49963202740 shard3/4（修复版 5bb6a55）	3601	1,601,702 次执行、零 crash、零超时、零 artifact；new_units_added 504
+2026-12-17	mp3_decode	GitHub Actions run 49963202740 shard4/4（修复版 5bb6a55）	3601	1,570,629 次执行、零 crash、零超时、零 artifact；new_units_added 369
+2026-12-17	mp3_decode	合计（M3 配额收口）	43212	14404（上一轮）+ 28808（本轮两轮各 4×3601s）= 43212 ≥ 43200，超 12 秒；本日八片 new_units_added 合计 3213（非零），故不计入"连续 3 夜零新覆盖"夜数
