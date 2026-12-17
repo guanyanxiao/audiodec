@@ -1,4 +1,4 @@
-//! `ics_info()` 与语法元素入口（ISO/IEC 14496-3 4.4.1.1 / 4.4.2）。
+//! `ics_info()`、`section_data()` 与语法元素入口（ISO/IEC 14496-3 4.4.1.1 / 4.4.2）。
 //!
 //! 目前只解到第一个语法元素的 `ics_info`：要跳过剩余 payload 必须先有 Huffman 码本，
 //! 故此层不承诺整帧扫描。
@@ -6,6 +6,10 @@
 use crate::error::DecodeError;
 
 use super::bits::BitReader;
+use super::sfb::{MAX_SFB_LONG, MAX_SFB_SHORT};
+
+/// 最多 8 个窗组（八短窗不合并时）。
+pub const MAX_GROUPS: usize = 8;
 
 /// 窗序列（`window_sequence`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +53,18 @@ impl IcsInfo {
         matches!(self.window_sequence, WindowSequence::EightShort)
     }
 
+    /// 窗组数：八短窗按 `scale_factor_grouping` 合并。
+    ///
+    /// 该字段的 7 个位依次对应窗 0-1 … 6-7 的边界：位为 1 表示两窗同组，
+    /// 位为 0 才另起一组——极性别搞反，否则 `ms_used` 位数与段循环次数都会错。
+    pub const fn window_groups(&self) -> usize {
+        if self.is_short() {
+            1 + 7 - (self.scale_factor_grouping & 0x7F).count_ones() as usize
+        } else {
+            1
+        }
+    }
+
     /// 解析 `ics_info()`。
     pub fn parse(br: &mut BitReader<'_>) -> Result<Self, DecodeError> {
         if br.read(1)? != 0 {
@@ -87,7 +103,63 @@ impl IcsInfo {
     }
 }
 
-/// 语法元素 ID（`id_syn_ele`）。
+/// 每个窗组、每个比例因子带的码本号（`section_data()`）。
+///
+/// 只有前 `window_groups` 组、每组前 `max_sfb` 项有效；
+/// `13/14/15` 分别是噪声带与两档强度立体声带。
+pub type BandCodebooks = [[u8; MAX_SFB_LONG]; MAX_GROUPS];
+
+/// 解析 `section_data()`；八短窗每个窗组各有一段。
+///
+/// 段长字段宽度按窗口类型分档（长窗 5 位、八短窗 3 位），且全 1 是 escape，
+/// 需要继续读增量并累加——按固定 4 位读会让后续每一位整体错位（05 T51）。
+/// `section_codebook == 12` 为保留值；05 T39：零长度段直接判错。
+pub fn parse_section_data(
+    br: &mut BitReader<'_>,
+    max_sfb: u8,
+    num_swb: usize,
+    groups: usize,
+    short: bool,
+) -> Result<BandCodebooks, DecodeError> {
+    let max_sfb = usize::from(max_sfb);
+    let ceiling = if short { MAX_SFB_SHORT } else { MAX_SFB_LONG };
+    if max_sfb > num_swb || max_sfb > ceiling || groups == 0 || groups > MAX_GROUPS {
+        return Err(DecodeError::InvalidData);
+    }
+    let sect_bits = if short { 3 } else { 5 };
+    let esc = (1usize << sect_bits) - 1;
+    let mut cb = [[0u8; MAX_SFB_LONG]; MAX_GROUPS];
+    for group in cb.iter_mut().take(groups) {
+        let mut band = 0usize;
+        while band < max_sfb {
+            let codebook = br.read(4)? as u8;
+            if codebook == 12 {
+                return Err(DecodeError::InvalidData);
+            }
+            let mut len = 0usize;
+            loop {
+                let incr = br.read(sect_bits)? as usize;
+                len += incr;
+                if len > max_sfb {
+                    return Err(DecodeError::InvalidData);
+                }
+                if incr != esc {
+                    break;
+                }
+            }
+            if len == 0 || band + len > max_sfb {
+                return Err(DecodeError::InvalidData);
+            }
+            for slot in group.iter_mut().skip(band).take(len) {
+                *slot = codebook;
+            }
+            band += len;
+        }
+    }
+    Ok(cb)
+}
+
+/// `raw_data_block` 内的元素类型（`id_syn_ele`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElementId {
     /// 单声道元素。
@@ -108,8 +180,7 @@ pub enum ElementId {
     End,
 }
 
-/// 一个 `raw_data_block` 开头解出的信息。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `raw_data_block` 开头第一个元素在 `section_data()` 之后能取到的字段。
 pub struct ElementHead {
     /// 元素类型。
     pub id: ElementId,
@@ -119,14 +190,20 @@ pub struct ElementHead {
     pub common_window: bool,
     /// CPE 的 `ms_mask_present`（仅 `common_window` 时存在）。
     pub ms_mask_present: u8,
+    /// 逐组逐带 M/S 位图（`ms_mask_present == 1` 时存在，位序为组优先）。
+    pub ms_used: u128,
     /// 首个声道的 `ics_info`（`End`/`Fil` 时为 `None`）。
     pub ics: Option<IcsInfo>,
+    /// 首个声道的 `global_gain`（`End`/`Fil` 时为 `None`）。
+    pub global_gain: Option<u8>,
+    /// 首个声道的 `section_data()` 结果。
+    pub sections: Option<BandCodebooks>,
 }
 
 /// 解 `raw_data_block` 开头的第一个元素，直到 `ics_info()` 为止。
 ///
 /// CCE / DSE / PCE 需要更多语法才能走到 `ics_info`，当前返回 `Unsupported`。
-pub fn parse_head(payload: &[u8]) -> Result<ElementHead, DecodeError> {
+pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, DecodeError> {
     let mut br = BitReader::new(payload);
     let id = match br.read(3)? {
         0 => ElementId::Sce,
@@ -143,31 +220,70 @@ pub fn parse_head(payload: &[u8]) -> Result<ElementHead, DecodeError> {
         instance_tag: 0,
         common_window: false,
         ms_mask_present: 0,
+        ms_used: 0,
         ics: None,
+        global_gain: None,
+        sections: None,
     };
     match id {
         ElementId::Sce | ElementId::Lfe => {
             head.instance_tag = br.read(4)? as u8;
-            let _global_gain = br.read(8)?;
-            head.ics = Some(IcsInfo::parse(&mut br)?);
+            let gain = br.read(8)? as u8;
+            let ics = IcsInfo::parse(&mut br)?;
+            head.global_gain = Some(gain);
+            head.sections = Some(sections_for(&mut br, &ics, sampling_index)?);
+            head.ics = Some(ics);
         }
         ElementId::Cpe => {
             head.instance_tag = br.read(4)? as u8;
             head.common_window = br.read(1)? != 0;
             if head.common_window {
-                head.ics = Some(IcsInfo::parse(&mut br)?);
+                let ics = IcsInfo::parse(&mut br)?;
                 head.ms_mask_present = br.read(2)? as u8;
                 if head.ms_mask_present == 3 {
                     // 05 T45：3 是 scalable AAC 的保留值，不是"全带 M/S"
                     return Err(DecodeError::Unsupported);
                 }
+                if head.ms_mask_present == 1 {
+                    // ms_used：组数 × max_sfb 个位，漏算窗组会让后续每一位整体错位
+                    let bits = ics.window_groups() * usize::from(ics.max_sfb);
+                    for bit in 0..bits {
+                        if br.read(1)? != 0 {
+                            head.ms_used |= 1u128 << bit;
+                        }
+                    }
+                }
+                let gain = br.read(8)? as u8;
+                head.global_gain = Some(gain);
+                head.sections = Some(sections_for(&mut br, &ics, sampling_index)?);
+                head.ics = Some(ics);
             } else {
-                let _global_gain = br.read(8)?;
-                head.ics = Some(IcsInfo::parse(&mut br)?);
+                let gain = br.read(8)? as u8;
+                let ics = IcsInfo::parse(&mut br)?;
+                head.global_gain = Some(gain);
+                head.sections = Some(sections_for(&mut br, &ics, sampling_index)?);
+                head.ics = Some(ics);
             }
         }
         ElementId::Cce | ElementId::Dse | ElementId::Pce => return Err(DecodeError::Unsupported),
         ElementId::Fil | ElementId::End => {}
     }
     Ok(head)
+}
+
+/// 按 `ics_info` 取带数并解 `section_data()`。
+fn sections_for(
+    br: &mut BitReader<'_>,
+    ics: &IcsInfo,
+    sampling_index: u8,
+) -> Result<BandCodebooks, DecodeError> {
+    let num_swb =
+        super::sfb::num_swb(sampling_index, ics.is_short()).ok_or(DecodeError::Unsupported)?;
+    parse_section_data(
+        br,
+        ics.max_sfb,
+        num_swb,
+        ics.window_groups(),
+        ics.is_short(),
+    )
 }

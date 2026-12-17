@@ -199,7 +199,9 @@ fn rejects_bad_sync_layer_and_sampling_index() {
 
 use audiodec_core::decoders::aac::adts::AdtsFrames as Frames;
 use audiodec_core::decoders::aac::bits::BitReader;
+use audiodec_core::decoders::aac::ics::parse_section_data;
 use audiodec_core::decoders::aac::ics::{parse_head, ElementId};
+use audiodec_core::decoders::aac::sfb;
 
 #[test]
 fn bit_reader_is_msb_first() {
@@ -240,7 +242,7 @@ fn scan_heads(buf: &[u8]) -> (usize, [usize; 8], u8) {
     let mut max_sfb = 0u8;
     for (at, hdr) in Frames::new(buf).expect("起点合法") {
         let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
-        let head = parse_head(payload).expect("首个元素头必须可解");
+        let head = parse_head(payload, hdr.sampling_index).expect("首个元素头必须可解");
         kinds[head.id as usize] += 1;
         if let Some(ics) = head.ics {
             max_sfb = max_sfb.max(ics.max_sfb);
@@ -280,14 +282,15 @@ fn every_frame_head_parses() {
 fn ms_mask_reserved_value_is_rejected() {
     // 05 T45：CPE + common_window + ics_info(max_sfb=5) + ms_mask_present = 11b
     assert_eq!(
-        parse_head(&[0x21, 0x01, 0x58]).err(),
+        parse_head(&[0x21, 0x01, 0x58], 4).err(),
         Some(DecodeError::Unsupported)
     );
-    // 同一构造把 ms_mask_present 改成 01b：必须正常解出
-    let head = parse_head(&[0x21, 0x01, 0x48]).expect("ms_mask_present = 1");
-    assert!(head.common_window);
-    assert_eq!(head.ms_mask_present, 1);
-    assert_eq!(head.ics.expect("ics").max_sfb, 5);
+    // 把 ms_mask_present 改成 01b：ms_mask 通过，但其后没有 global_gain/section_data，
+    // 必须报错（不允许"头对了就当整帧解完"）
+    assert_eq!(
+        parse_head(&[0x21, 0x01, 0x48], 4).err(),
+        Some(DecodeError::InvalidData)
+    );
 }
 
 #[test]
@@ -296,7 +299,7 @@ fn first_frame_is_encoder_fill_element() {
     let buf = S_44K_192K;
     let (at, hdr) = Frames::new(buf).unwrap().next().unwrap();
     let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
-    let head = parse_head(payload).expect("首个元素头");
+    let head = parse_head(payload, hdr.sampling_index).expect("首个元素头");
     assert_eq!(head.id, ElementId::Fil);
     assert_eq!(head.ics, None);
     assert!(
@@ -310,7 +313,7 @@ fn first_audio_frame_is_long_window_with_common_window() {
     let buf = S_44K_192K;
     let (at, hdr) = Frames::new(buf).unwrap().nth(1).unwrap();
     let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
-    let head = parse_head(payload).expect("首个元素头");
+    let head = parse_head(payload, hdr.sampling_index).expect("首个元素头");
     assert_eq!(head.id, ElementId::Cpe);
     let ics = head.ics.expect("CPE 必须带 ics_info");
     assert!(head.common_window, "stereo 元素应带 common_window");
@@ -322,4 +325,137 @@ fn first_audio_frame_is_long_window_with_common_window() {
         "max_sfb = {}",
         ics.max_sfb
     );
+}
+
+// ---- 比例因子带表与 section_data ----
+
+#[test]
+fn sfb_tables_are_well_formed() {
+    for index in 0..13u8 {
+        for short in [false, true] {
+            let table = sfb::offsets(index, short).expect("13 个索引都必须有表");
+            let last = if short { 128 } else { 1024 };
+            assert_eq!(
+                table.first().copied(),
+                Some(0),
+                "index {index} short {short} 起点"
+            );
+            assert_eq!(
+                table.last().copied(),
+                Some(last),
+                "index {index} short {short} 终点"
+            );
+            for pair in table.windows(2) {
+                assert!(
+                    pair[1] > pair[0],
+                    "index {index} short {short} 必须严格递增"
+                );
+            }
+        }
+    }
+    // 44.1k/48k：长窗 49 带、短窗 14 带
+    assert_eq!(sfb::num_swb(4, false), Some(49));
+    assert_eq!(sfb::num_swb(4, true), Some(14));
+    assert_eq!(sfb::offsets(13, false), None, "越界索引必须返回 None");
+}
+
+#[test]
+fn section_data_rejects_zero_length() {
+    let num_swb = sfb::num_swb(4, false).expect("44.1k 长窗表");
+    // 一段 (cb=1, len=5)：0001 00101 → 0x12 0x80，正好覆盖 max_sfb=5
+    let mut ok = BitReader::new(&[0x12, 0x80]);
+    assert!(sections(&mut ok, 5, num_swb, 1, false).is_ok());
+    // 同样字节但要求覆盖 6 带：第二段 len 为 0，必须判错（05 T39）
+    let mut bad = BitReader::new(&[0x12, 0x80]);
+    assert_eq!(
+        sections(&mut bad, 6, num_swb, 1, false).err(),
+        Some(DecodeError::InvalidData)
+    );
+    // 段长超出 max_sfb 也必须判错：0001 00110 (len=6) → 0x13 0x00
+    let mut over = BitReader::new(&[0x13, 0x00]);
+    assert_eq!(
+        sections(&mut over, 5, num_swb, 1, false).err(),
+        Some(DecodeError::InvalidData)
+    );
+    // 码本 12 是保留值（05 T39 同源）：1100 → 0xC0
+    let mut reserved = BitReader::new(&[0xC0, 0x00]);
+    assert_eq!(
+        sections(&mut reserved, 5, num_swb, 1, false).err(),
+        Some(DecodeError::InvalidData)
+    );
+    // max_sfb 超过该采样率的带数
+    assert_eq!(
+        sections(&mut BitReader::new(&[0x12, 0x80]), 50, num_swb, 1, false).err(),
+        Some(DecodeError::InvalidData)
+    );
+}
+
+fn sections(
+    br: &mut BitReader<'_>,
+    max_sfb: u8,
+    num_swb: usize,
+    groups: usize,
+    short: bool,
+) -> Result<(), DecodeError> {
+    parse_section_data(br, max_sfb, num_swb, groups, short).map(|_| ())
+}
+
+#[test]
+fn section_data_covers_every_band_once() {
+    // max_sfb=6：两段 (cb=5,len=4) + (cb=14,len=2)，段长是 5 位
+    // 0101 00100 1110 00010 → 0x52 0x70 0x80
+    let mut br = BitReader::new(&[0x52, 0x70, 0x80]);
+    let cb = parse_section_data(&mut br, 6, 49, 1, false).expect("合法分段");
+    assert_eq!(&cb[0][..6], &[5, 5, 5, 5, 14, 14]);
+}
+
+#[test]
+fn section_length_escape_accumulates() {
+    // 长窗：max_sfb=40，一段 (cb=1, len=31+9) 用 escape 表示
+    // 0001 11111 01001 → 0x1F 0xA4
+    let mut br = BitReader::new(&[0x1F, 0xA4]);
+    let cb = parse_section_data(&mut br, 40, 49, 1, false).expect("escape 段长");
+    assert!(cb[0][..40].iter().all(|&v| v == 1));
+}
+
+#[test]
+fn short_window_parses_sections_per_group() {
+    // 两组、max_sfb=2、段长 3 位：组0 (cb=7,len=2)、组1 (cb=9,len=2)
+    // 0111 010 1001 010 → 0x75 0x28
+    let mut br = BitReader::new(&[0x75, 0x28]);
+    let cb = parse_section_data(&mut br, 2, 14, 2, true).expect("两组各一段");
+    assert_eq!(&cb[0][..2], &[7, 7]);
+    assert_eq!(&cb[1][..2], &[9, 9]);
+}
+
+#[test]
+fn real_frames_have_valid_sections() {
+    for (name, buf) in [
+        ("44.1k/2ch/192k", S_44K_192K),
+        ("44.1k/2ch/128k", S_44K_128K),
+        ("48k/2ch/256k", S_48K_256K),
+        ("22.05k/1ch/64k", S_22K_64K),
+        ("16k/1ch/32k", S_16K_32K),
+    ] {
+        let mut bands_total = 0usize;
+        for (at, hdr) in Frames::new(buf).expect("起点合法") {
+            let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
+            let head = parse_head(payload, hdr.sampling_index).expect("元素头");
+            let ics = match head.ics {
+                Some(ics) => ics,
+                None => continue, // FIL/END
+            };
+            let cb = head.sections.expect("必须解出 section_data");
+            let max = usize::from(ics.max_sfb);
+            let groups = ics.window_groups();
+            // 05 T39 的直接体现：每段非空、每组合计正好 max_sfb，不会留下未写入的带
+            for group in cb.iter().take(groups) {
+                for value in group.iter().take(max) {
+                    assert!(*value != 12, "{name} 码本 12 是保留值");
+                }
+            }
+            bands_total += max * groups;
+        }
+        assert!(bands_total > 0, "{name} 应至少解出一个带");
+    }
 }
