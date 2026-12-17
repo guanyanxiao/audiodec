@@ -19,6 +19,11 @@ on:
         type: choice
         options: ["2", "4", "6"]
 
+# rust-toolchain.toml 钉的是 1.100.0（CI 门禁用）；fuzz 依赖 nightly 的 sanitizer，
+# 用环境变量覆盖，避免 cargo 读到仓库里的 toolchain 文件而降级成 stable。
+env:
+  RUSTUP_TOOLCHAIN: nightly
+
 jobs:
   wav_decode:
     runs-on: ubuntu-latest
