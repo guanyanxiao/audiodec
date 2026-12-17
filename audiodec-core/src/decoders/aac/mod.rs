@@ -3,6 +3,7 @@
 pub mod adts;
 pub mod bits;
 mod cos_tab;
+pub mod decoder;
 pub mod frame;
 pub mod huffman;
 pub mod hufftab_sf;
@@ -18,4 +19,6 @@ pub mod spec;
 pub mod stereo;
 pub mod tns;
 pub mod window;
+
+pub use decoder::AacDecoder;
 mod window_tab;

@@ -373,3 +373,63 @@ fn poisoned_flag_never_set_by_normal_stream() {
     assert_eq!(audio_decoder_get_state(ctx), 1); // 仍是 OPENED
     audio_decoder_free(ctx);
 }
+
+#[test]
+fn open_aac_adts_memory_and_read() {
+    let bytes: &[u8] = include_bytes!("../../audiodec-core/tests/data/aac/aac_44100_2_192k.aac");
+    let ctx = audio_decoder_new();
+    assert_eq!(
+        audio_decoder_open_memory(ctx, bytes.as_ptr(), bytes.len()),
+        OK,
+        "{}",
+        last_error(ctx)
+    );
+
+    let mut rate = 0u32;
+    let (mut ch, mut bits, mut valid, mut sf, mut mask) = (0u8, 0u8, 0u8, 9u8, 1u32);
+    assert_eq!(
+        audio_decoder_get_pcm_format(
+            ctx, &mut rate, &mut ch, &mut bits, &mut valid, &mut sf, &mut mask
+        ),
+        OK
+    );
+    assert_eq!((rate, ch, bits, valid, sf), (44_100, 2, 32, 32, 1));
+
+    // ADTS 无索引：total_frames 未知。
+    let mut total = 1u64;
+    let mut known = 1i32;
+    assert_eq!(
+        audio_decoder_get_total_frames(ctx, &mut total, &mut known),
+        OK
+    );
+    assert_eq!(known, 0);
+
+    let mut buf = vec![0.0f32; 4096];
+    let mut written = 0usize;
+    assert_eq!(
+        audio_decoder_read_f32(ctx, buf.as_mut_ptr(), buf.len(), &mut written),
+        OK,
+        "{}",
+        last_error(ctx)
+    );
+    assert_eq!(written, buf.len());
+    assert!(buf.iter().any(|s| s.abs() > 1e-3), "不能整段静音");
+
+    let mut pos = 0u64;
+    assert_eq!(audio_decoder_get_position(ctx, &mut pos), OK);
+    assert_eq!(pos, 2048);
+
+    // 帧对齐 seek：落点精确，仍能继续读。
+    let mut actual = 0u64;
+    assert_eq!(audio_decoder_seek(ctx, 5000, &mut actual), OK);
+    assert_eq!(actual, 5000);
+    let mut two = [0.0f32; 2];
+    assert_eq!(
+        audio_decoder_read_f32(ctx, two.as_mut_ptr(), 2, &mut written),
+        OK
+    );
+    assert_eq!(written, 2);
+
+    assert_eq!(audio_decoder_close(ctx), OK);
+    audio_decoder_free(ctx);
+}

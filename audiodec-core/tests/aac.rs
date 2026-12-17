@@ -1410,3 +1410,185 @@ fn probe_does_not_advance_on_failure() {
     assert!(probe(&mut src).is_err());
     assert_eq!(src.position(), 0, "失败后源位置必须与进入时一致");
 }
+
+// ---- L4 适配层：AacDecoder（统一入口）----
+
+use audiodec_core::decoders::aac::frame::FRAME_SAMPLES;
+use audiodec_core::{AacDecoder, Decoder, DecoderState, SampleFormat, StreamSource};
+
+/// 直接压 ADTS 切帧 + 整帧解码（不经 AacDecoder），得到参考 PCM。
+fn direct_pcm(data: &[u8]) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut dec: Option<FrameDecoder> = None;
+    let mut pcm = vec![0.0f32; 2 * audiodec_core::decoders::aac::frame::FRAME_SAMPLES];
+    for (at, hdr) in AdtsFrames::new(data).expect("起点合法") {
+        let Some(payload) = data.get(at + hdr.header_len()..at + hdr.frame_len) else {
+            break;
+        };
+        let d = dec.get_or_insert_with(|| FrameDecoder::new(hdr.sampling_index));
+        let info = d.decode_block(payload, &mut pcm).expect("整帧解码");
+        out.extend_from_slice(&pcm[..info.channels * info.samples]);
+    }
+    out
+}
+
+fn open_aac(data: &[u8]) -> AacDecoder {
+    let mut dec = AacDecoder::new();
+    dec.open(Box::new(BytesSource::new(std::sync::Arc::from(data))))
+        .expect("open");
+    dec
+}
+
+#[test]
+fn decoder_pcm_matches_direct_frame_path() {
+    let expect = direct_pcm(S_44K_192K);
+    let mut dec = open_aac(S_44K_192K);
+    assert_eq!(dec.get_state(), DecoderState::Opened);
+    let fmt = dec.get_pcm_format();
+    assert_eq!(fmt.sample_rate, 44_100);
+    assert_eq!(fmt.channels, 2);
+    assert_eq!(fmt.sample_format, SampleFormat::Float);
+    assert_eq!(dec.get_total_frames(), None, "ADTS 无索引");
+    let mut got = vec![0.0f32; expect.len()];
+    let mut filled = 0;
+    while filled < got.len() {
+        let n = dec.read_f32(&mut got[filled..]).expect("read");
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    assert_eq!(filled, expect.len(), "采样数应与直接路径一致");
+    assert_eq!(got, expect, "两条路径必须逐位相同");
+    assert_eq!(dec.get_position(), (filled / 2) as u64);
+    // EOF 之后继续读仍是 0
+    let mut tail = [0.0f32; 8];
+    assert_eq!(dec.read_f32(&mut tail).expect("eof"), 0);
+}
+
+#[test]
+fn decoder_seek_within_and_across_frames() {
+    let expect = direct_pcm(S_44K_192K);
+    let total = (expect.len() / 2) as u64;
+    let mut dec = open_aac(S_44K_192K);
+
+    // 前向跨帧 seek：落到第 1500 个采样帧（第二帧内）
+    assert_eq!(dec.seek(1500).expect("seek"), 1500);
+    let mut got = vec![0.0f32; 2 * 1024];
+    let n = dec.read_f32(&mut got).expect("read");
+    assert_eq!(n, got.len());
+    // 落点帧整帧都是 `prev_overlap + 本帧 IMDCT`：seek 会先把前置帧解掉补上重叠，
+    // 所以落点帧就该与顺序解码逐位相同（不是"误差 ≤1 帧"）。
+    assert_eq!(got, expect[1500 * 2..1500 * 2 + got.len()]);
+    // 帧内回退：同一帧内移动不重解
+    assert_eq!(dec.seek(1200).expect("seek back within frame"), 1200);
+    let mut got = vec![0.0f32; 2];
+    assert_eq!(dec.read_f32(&mut got).expect("read"), 2);
+    assert_eq!(got, expect[1200 * 2..1200 * 2 + 2]);
+
+    // 跨帧回退：需要从流起点重来
+    assert_eq!(dec.seek(0).expect("rewind"), 0);
+    let mut head = vec![0.0f32; 2 * 1024];
+    assert_eq!(dec.read_f32(&mut head).expect("read"), head.len());
+    assert_eq!(head, expect[..2 * 1024], "回退后首帧必须逐位相同");
+
+    // 越过末尾：钳到末尾且不报错（02 4.4）
+    let landed = dec.seek(total + 100).expect("seek past end");
+    assert_eq!(landed, total);
+    let mut buf = [0.0f32; 4];
+    assert_eq!(dec.read_f32(&mut buf).expect("eof"), 0);
+}
+
+#[test]
+fn decoder_forward_only_on_stream_source() {
+    let mut rest = S_44K_192K.to_vec();
+    let src = StreamSource::new(Box::new(move |buf: &mut [u8]| {
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        rest.drain(..n);
+        Ok(n)
+    }));
+    let mut dec = AacDecoder::new();
+    dec.open(Box::new(src)).expect("open stream");
+    let mut buf = vec![0.0f32; 2 * 2048];
+    assert!(dec.read_f32(&mut buf).expect("read") > 0);
+    // 回退需要重开流：明确 Unsupported
+    assert_eq!(dec.seek(0), Err(DecodeError::Unsupported));
+    // 前向仍可用
+    assert!(dec.seek(4096).expect("forward seek") >= 4096);
+}
+
+#[test]
+fn decoder_rejects_multi_block_frame() {
+    // raw_blocks != 0：一帧多块，本层不解，明确拒绝
+    let mut data = S_44K_192K.to_vec();
+    data[6] |= 0x01;
+    let mut dec = AacDecoder::new();
+    assert_eq!(
+        dec.open(Box::new(BytesSource::new(std::sync::Arc::from(&data[..])))),
+        Err(DecodeError::Unsupported)
+    );
+}
+
+#[test]
+fn decoder_stops_at_truncated_tail() {
+    // 末尾掐掉 1 字节：最后一帧不足一整帧，前面完整帧照常解出，不报错、不补静音
+    let mut data = S_44K_192K.to_vec();
+    data.truncate(data.len() - 1);
+    let mut dec = open_aac(&data);
+    let mut total = 0usize;
+    let mut buf = vec![0.0f32; 2 * 1024];
+    loop {
+        let n = dec.read_f32(&mut buf).expect("read");
+        if n == 0 {
+            break;
+        }
+        total += n / 2;
+    }
+    let full = direct_pcm(S_44K_192K).len() / 2;
+    assert_eq!(total, full - 1024, "只少最后一帧：{total} vs {full}");
+}
+
+#[test]
+fn decoder_close_frees_and_is_idempotent() {
+    let mut dec = open_aac(S_44K_192K);
+    dec.close().expect("close");
+    assert_eq!(dec.get_state(), DecoderState::Closed);
+    dec.close().expect("二次 close 幂等");
+    assert_eq!(dec.read_f32(&mut [0.0f32; 4]), Err(DecodeError::NotOpen));
+}
+
+#[test]
+fn decoder_seek_is_exact_on_every_real_sample() {
+    for (si, data) in [S_44K_192K, S_44K_128K, S_48K_256K, S_22K_64K, S_16K_32K]
+        .into_iter()
+        .enumerate()
+    {
+        let expect = direct_pcm(data);
+        let ch = usize::from(open_aac(data).get_pcm_format().channels);
+        let frames = expect.len() / ch;
+        let mut dec = open_aac(data);
+        for target in [0u64, 1500, (frames / 2) as u64, (frames - 1) as u64] {
+            assert_eq!(dec.seek(target).expect("seek"), target);
+            let mut got = vec![0.0f32; ch * FRAME_SAMPLES * 4];
+            let n = dec.read_f32(&mut got).expect("read");
+            let from = target as usize * ch;
+            let max = got[..n]
+                .iter()
+                .zip(&expect[from..from + n])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            // 落点帧若带 PNS 噪声带，噪声种子起点与顺序解码不同，残差在 09 的 PCM 判据
+            // （1e-5 / 110 dB）以内；非噪声帧逐位相同。
+            assert!(max <= 1e-5, "sample={si} target={target} max|Δ|={max:e}");
+            if n > ch * FRAME_SAMPLES {
+                // 之后的重叠由落点帧自身决定，必须逐位相同（证明没有状态漂移）。
+                assert_eq!(
+                    got[ch * FRAME_SAMPLES..n],
+                    expect[from + ch * FRAME_SAMPLES..from + n],
+                    "sample={si} target={target} 落点之后必须逐位相同"
+                );
+            }
+        }
+    }
+}

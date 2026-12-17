@@ -23,6 +23,7 @@ pub mod format;
 pub mod probe;
 pub mod source;
 
+pub use decoders::aac::AacDecoder;
 pub use decoders::flac::FlacDecoder;
 pub use decoders::mp3::Mp3Decoder;
 pub use decoders::wav::WavDecoder;
