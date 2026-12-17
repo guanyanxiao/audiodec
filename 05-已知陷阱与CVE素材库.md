@@ -1,8 +1,8 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.3
-**生效日期**：2026-12-16
+**版本**：v1.4
+**生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
 
@@ -260,11 +260,86 @@
 
 ---
 
+---
+
+## 第十编 AAC-LC 专项（M3.5 起，2026-12-17 补录）
+
+> 本编每条都对应"别人已经踩爆、我们抄不到只能自证"的问题。条目一旦在实现中被触发，按 01 第十编计缺陷。
+
+### T39 零长度频谱 section `[V]`
+- 现象：`section_data` 里某个 section 的 `section_length == 0`，解码器按"空段"继续推进，sfb 计数不前进，后续全部错位或原地打转。
+- 必守：section 长度必须 ≥1；为 0 即 `InvalidData`（不得宽容跳过）。
+- 证据：FFmpeg PR #26811（2026-12-12，Baptiste Coudurier）明确 "rejects zero-length spectral sections"，见 https://www.mail-archive.com/ffmpeg-devel@ffmpeg.org/msg192910.html
+- 关联：AAC。
+
+### T40 codebook 11 的 escape 长度无上限 `[V]`
+- 现象：码本 11 的 `escape_sequence`（连续 `0xFF`）不设上限，攻击者可用长串 0xFF 让幅度指数化膨胀，或让码字读取越过帧尾。
+- 必守：escape 计数封顶；量化幅度上限 8191；越界即 `InvalidData`（与 09 C-31 同类：宁可终止也不补位）。
+- 证据：FAAD2 2.11.3 ChangeLog "Cap escape length in `huffman_spectral_data_2`"，见 http://raw.githubusercontent.com/knik0/faad2/refs/tags/2.11.4/ChangeLog
+- 关联：AAC。
+
+### T41 逆量化表索引越界（-32768） `[V]`
+- 现象：反量化查 `x^(4/3)` 表时用未做域检查的量化值做索引，`-32768` 这类极值直接越界读。
+- 必守：量化值先做区间检查（AAC 合法域约为 `-8191..=8191`，含符号扩展）再查表；表索引一律 `checked` 或先判域。
+- 证据：FAAD2 2.11.3 ChangeLog "Fix out-of-bounds `iq_table` read in `iquant` for -32768"（同上 URL）。
+- 关联：AAC。
+
+### T42 比例因子差分累积越界 `[V]`
+- 现象：`scale_factor_data` 是差分累积，码字可把累积值推到 0 以下或远超 255；后续拿它做移位/查表即越界。
+- 必守：累积值必须落在 `0..=255`，越界即 `InvalidData`；噪声带用独立的累积量，不得与谱带混用同一个。
+- 证据：FFmpeg `aac.c` 中对 `offset > 255U` 直接报错返回（`sf[idx] = ff_aac_pow2sf_tab[-offset + 300]` 之前），见 https://ffmpeg.org/doxygen/0.5/aac_8c-source.html
+- 关联：AAC。
+
+### T43 噪声带（PNS）的比例因子不是 Huffman 差分 `[V]`
+- 现象：以为所有带都走同一个比例因子码本，于是噪声带读错位数并连带把后面整帧读歪。
+- 必守：`NOISE_BT` 带每带读 9 bit 的 `noise_nrg` 绝对值（`值 - 256`），只有非首带且 `noise_flag` 已耗尽时才回到 Huffman 差分。
+- 证据：FFmpeg `aac.c` 里 `NOISE_BT` 分支 `offset[1] += get_bits(gb, 9) - 256;`（同上 URL）。
+- 关联：AAC。
+
+### T44 噪声能量求和的整型溢出 `[V]`
+- 现象：把多个带的噪声能量累加成定点和时溢出，静音或反相输出。
+- 必守：能量累加用更宽的类型或浮点，累加前先判上界。
+- 证据：FAAD2 2.11.3 ChangeLog "Fix signed overflow in `estimate_current_envelope` energy sum"（同 T40 URL）。
+- 关联：AAC。
+
+### T45 `ms_mask_present == 3` 是保留值 `[V]`
+- 现象：把 3 当成"全带使用 M/S"处理，得到能播但相位错的结果。
+- 必守：3 一律 `Unsupported`；0 = 不用，1 = 逐带读 `ms_used`，2 = 全带用。
+- 证据：FFmpeg `aacdec.c` 注释 "[3] reserved for scalable AAC"，见 https://ffmpeg.org/doxygen/0.6/aacdec_8c.html
+- 关联：AAC。
+
+### T46 `common_window` 时第二声道重复读 `ics_info` `[I]`
+- 现象：CPE 两声道共享一份 `ics_info`，实现里对第二声道又读一遍，之后每一位都错位，整帧报废且不报错。
+- 必守：`common_window == 1` 时 `ics_info` 只解析一次并复制给两声道；第二声道从 `global_gain` 继续。
+- 关联：AAC。
+
+### T47 强度立体声的 `pos == 15` 非法 `[I]`
+- 现象：`pos` 取 15 时按 `(pos+1)/2` 之类的换算得到非预期缩放，输出电平异常。
+- 必守：`pos == 15` 视为无效，按 0 处理或拒绝，不得进入缩放公式。
+- 关联：AAC（强度立体声带）。
+
+### T48 短窗分组末组不得合并 `[I]`
+- 现象：按 `scale_factor_grouping` 把 8 个短窗全合并，最后一组被越过 1024 边界。
+- 必守：分组位只有 7 位（最多合并前 7 个边界），最后一段永远独立；合并后的组宽必须与 sfb 表对齐。
+- 关联：AAC。
+
+### T49 单个 `raw_data_block` 可含多个元素 `[I]`
+- 现象：只解第一个元素就当作整帧结束，双声道/带填充/带耦合的流少解一半声道且不报错。
+- 必守：按 `id_syn_ele` 循环直到 `ID_END`；`ID_FIL` 必须按 `count` 跳过；出现未知元素按 `Unsupported`。
+- 关联：AAC（当前 M3.5 实现只解到首元素头，属已知未完成项，不是缺陷）。
+
+### T50 ADTS 异常帧的语义以实测为准 `[V]`
+- 现象：凭想象决定"截断补静音""坏帧整条流报废"，与主流实现行为不一致。
+- 必守：按 09 C-30 第 6 项执行（丢坏帧继续 / 帧内截断即正常结束且不补零 / 起点无同步字即 `Unsupported`）。
+- 证据：本机 ffmpeg 4.4.2 实测（2026-12-17），结论已固化进 09 v1.9。
+- 关联：AAC、ADTS。
+
 ## 第九编 检索关键词（与 06 联动）
 
 - 安全类：`CVE {format} decoder`、`oss-fuzz {lib} crash`、`integer overflow {format} decode`、`heap buffer overflow {format}`、`out of bounds read {format}`
 - 行为类：`{format} decoder pitfall`、`{format} seek accuracy`、`{format} encoder delay padding`、`{format} VBR seek`、`{format} specification errata`
 - 对照类：`{lib} github issue decoder`、`{format} decoder test failure`
+- AAC 专项：`aacdec zero length section`、`faad2 changelog huffman_spectral_data`、`aac iquant -32768`、`aac dec_refbits TNS`、`aac ms_mask_present 3`
 
 ---
 
@@ -276,6 +351,7 @@
 | v1.1 | 2026-12-16 | 全文 | 引入证据分级 `[V]/[I]/[U]`；**推翻 T20/T21**（帧头 code=0 是继承而非错误）；新增 T29-T38；原 8 条无法核实的 CVE/issue 降级 `[U]` 并保留行为；新增已核实 CVE 表（14 条 + 2 条间接）；新增 FLAC CRC 策略（T31/C-25） | C-09 C-12 C-19 C-25 |
 | v1.2 | 2026-12-16 | T5 | seek 误差上界区分"MP3 帧"与"采样帧"，补 MPEG-2/2.5 的 576 采样帧 | 外部审阅 P1 |
 | v1.3 | 2026-12-16 | T15 | 追加 T15-B：EXTENSIBLE `valid_bits < bits` 不得右移（MSB 左对齐，容器即满量程）；`valid_bits` 仅上报 | **09 C-26**（M1 实现期发现） |
+| v1.4 | 2026-12-17 | 第十编（新增 T39-T50） | 补录 AAC-LC 专项 12 条：零长度 section、码本 11 escape 无上限、反量化索引越界、比例因子差分越界、PNS 噪声能量语义与溢出、`ms_mask_present==3` 保留值、common_window 重复解析、强度立体声 pos=15、短窗分组末组、多元素 rdb、ADTS 异常帧语义；每条标 `[V]/[I]` 与来源 | 外部前辈记录（FFmpeg PR #26811、FAAD2 2.11.3 ChangeLog、FFmpeg aac.c/aacdec.c）+ 09 C-30 |
 
 ---
 

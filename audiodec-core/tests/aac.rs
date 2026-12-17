@@ -277,6 +277,20 @@ fn every_frame_head_parses() {
 }
 
 #[test]
+fn ms_mask_reserved_value_is_rejected() {
+    // 05 T45：CPE + common_window + ics_info(max_sfb=5) + ms_mask_present = 11b
+    assert_eq!(
+        parse_head(&[0x21, 0x01, 0x58]).err(),
+        Some(DecodeError::Unsupported)
+    );
+    // 同一构造把 ms_mask_present 改成 01b：必须正常解出
+    let head = parse_head(&[0x21, 0x01, 0x48]).expect("ms_mask_present = 1");
+    assert!(head.common_window);
+    assert_eq!(head.ms_mask_present, 1);
+    assert_eq!(head.ics.expect("ics").max_sfb, 5);
+}
+
+#[test]
 fn first_frame_is_encoder_fill_element() {
     // ffmpeg 在第一帧塞了带 "Lavc" 串的 FIL，正好用来验证切帧与位序对齐
     let buf = S_44K_192K;

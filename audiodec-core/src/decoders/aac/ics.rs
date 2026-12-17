@@ -157,6 +157,10 @@ pub fn parse_head(payload: &[u8]) -> Result<ElementHead, DecodeError> {
             if head.common_window {
                 head.ics = Some(IcsInfo::parse(&mut br)?);
                 head.ms_mask_present = br.read(2)? as u8;
+                if head.ms_mask_present == 3 {
+                    // 05 T45：3 是 scalable AAC 的保留值，不是"全带 M/S"
+                    return Err(DecodeError::Unsupported);
+                }
             } else {
                 let _global_gain = br.read(8)?;
                 head.ics = Some(IcsInfo::parse(&mut br)?);
