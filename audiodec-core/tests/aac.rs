@@ -199,7 +199,7 @@ fn rejects_bad_sync_layer_and_sampling_index() {
 
 use audiodec_core::decoders::aac::adts::AdtsFrames as Frames;
 use audiodec_core::decoders::aac::bits::BitReader;
-use audiodec_core::decoders::aac::huffman::{decode_sf_symbol, sf_codeword};
+use audiodec_core::decoders::aac::huffman::{decode_sf_symbol, decode_spectral, sf_codeword};
 use audiodec_core::decoders::aac::ics::{parse_head, ElementId};
 use audiodec_core::decoders::aac::ics::{
     parse_section_data, BandCodebooks, IcsInfo, WindowSequence, MAX_GROUPS,
@@ -583,4 +583,69 @@ impl BitWriter {
     fn finish(self) -> Vec<u8> {
         self.bytes
     }
+}
+
+#[test]
+fn spectral_codebooks_roundtrip_and_kraft() {
+    // 11 个码本、1241 个码字：逐个自编码→自解码，且每个码本 Kraft 和恰为 1
+    for book in 1..=11u8 {
+        let index = usize::from(book) - 1;
+        let keys = audiodec_core::decoders::aac::hufftab_spec::BOOK_KEYS[index];
+        let vals = audiodec_core::decoders::aac::hufftab_spec::BOOK_VALS[index];
+        let dim = usize::from(audiodec_core::decoders::aac::hufftab_spec::DIM[index]);
+        assert_eq!(vals.len(), keys.len() * dim, "码本 {book} 值表长度");
+
+        let mut kraft = 0f64;
+        for (pos, &key) in keys.iter().enumerate() {
+            let len = (key >> 16) as u8;
+            let code = key & 0xffff;
+            kraft += 2f64.powi(-i32::from(len));
+
+            let mut bits = BitWriter::new();
+            bits.write(code, len);
+            let buf = bits.finish();
+            let mut br = BitReader::new(&buf);
+            let mut out = [0i16; 4];
+            if let Err(err) = decode_spectral(&mut br, book, &mut out) {
+                panic!("码本 {book} 第 {pos} 项 key={key:#x} 解不出：{err:?}");
+            }
+            for i in 0..dim {
+                assert_eq!(
+                    out[i],
+                    i16::from(vals[pos * dim + i]),
+                    "码本 {book} 第 {pos} 项"
+                );
+            }
+            assert_eq!(
+                br.bits_read(),
+                usize::from(len),
+                "码本 {book} 第 {pos} 项码长"
+            );
+        }
+        assert!((kraft - 1.0).abs() < 1e-12, "码本 {book} Kraft 和 {kraft}");
+    }
+}
+
+#[test]
+fn spectral_bad_book_and_short_buffer_rejected() {
+    // 码本号越界 → InvalidArg
+    let buf = [0u8; 4];
+    let mut br = BitReader::new(&buf);
+    let mut out = [0i16; 4];
+    assert_eq!(
+        decode_spectral(&mut br, 0, &mut out).err(),
+        Some(DecodeError::InvalidArg)
+    );
+    assert_eq!(
+        decode_spectral(&mut br, 12, &mut out).err(),
+        Some(DecodeError::InvalidArg)
+    );
+
+    // 位不够 → InvalidData（不许读出越界值）
+    let empty: [u8; 0] = [];
+    let mut br = BitReader::new(&empty);
+    assert_eq!(
+        decode_spectral(&mut br, 1, &mut out).err(),
+        Some(DecodeError::InvalidData)
+    );
 }
