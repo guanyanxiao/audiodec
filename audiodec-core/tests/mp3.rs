@@ -465,3 +465,61 @@ fn decoder_seek_backwards_after_playback() {
     }
     assert_tail_matches(name, 5000, &got, &all, 5000, nch, spf);
 }
+
+/// 去掉首帧里的 Xing/Info 索引块，等价于"编码器没写索引"的流（A 的既定语义：长度未知）。
+fn strip_index(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let first = frame_offsets(data)[0];
+    let end = first + parse_header(&data[first..]).expect("首帧头").frame_len;
+    for tag in [b"Xing".as_slice(), b"Info".as_slice()] {
+        if let Some(pos) = out[first..end]
+            .windows(4)
+            .position(|w| w == tag)
+            .map(|p| first + p)
+        {
+            out[pos..pos + 4].fill(0);
+        }
+    }
+    out
+}
+
+/// 09 C-38 / A 的既定语义：无索引样本（无 Xing/VBRI）总长恒 `None`，
+/// 且重同步的字节级扫描不得推进 position（position 只由已输出样点驱动）。
+#[test]
+fn garbage_keeps_total_unknown_and_position_untouched() {
+    let (name, data) = SEEKS_SEEDS[0];
+    let clean = strip_index(data);
+    assert_eq!(
+        open_mp3(&clean).get_total_frames(),
+        None,
+        "{name} 去索引后长度未知"
+    );
+    let (all, nch, _) = decode_all(&clean);
+    let offs = frame_offsets(&clean);
+    assert!(offs.len() > 10, "{name} 帧数不足");
+
+    let cut = offs[6];
+    let mut broken = clean[..cut].to_vec();
+    broken.extend_from_slice(&[0u8; 16]);
+    broken.extend_from_slice(&clean[cut..]);
+
+    let mut d = open_mp3(&broken);
+    assert_eq!(d.get_total_frames(), None, "{name} 无索引时长度未知");
+    let mut got = Vec::new();
+    let mut buf = vec![0.0f32; 4096];
+    loop {
+        let n = d.read_f32(&mut buf).expect("重同步后不该报错");
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+        // 扫描期间 position 只能等于已输出样点数，不能因读字节而前移。
+        assert_eq!(
+            d.get_position(),
+            u64::try_from(got.len() / nch).unwrap(),
+            "{name} position 被扫描推进"
+        );
+    }
+    assert_eq!(got.len(), all.len(), "{name} 插垃圾不应丢帧");
+    assert_eq!(d.get_total_frames(), None, "{name} 解码后仍未知");
+}

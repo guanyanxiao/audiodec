@@ -727,7 +727,8 @@
 - 处置：`decode_one` 拆成"重试外壳 + `decode_attempt`"：`InvalidData` → `resync()`（清零位储器/重叠/合成滤波/强度立体声位置，逐字节找自洽帧头，放进 `pending` 交接）→ 继续解；64 KiB 内找不到按流结束；连续 32 次失败才 `InvalidData`。重同步期间不推进 position。
 - 实测：帧 6 前插 16 字节 `0x00` → 输出总长不变、尾部逐位相同；首帧后接 64 KiB 纯零 → 只输出首帧并按流结束，不报错。
 - 必守：重同步不许清空/重建输出缓冲，只许改游标；扫同步字不许用块读（除非能找到原位置回退）；"解成功"必须同时保证 `pcm` 非空，否则就是本条的复发。
-- 关联：05 T23/T96、09 C-38、`audiodec-core/tests/mp3.rs` 的 `decoder_resyncs_after_garbage_between_frames`、`decoder_stops_after_unrecoverable_garbage`。
+- 定向 fuzz（2026-12-18）：自造 39 份靶向语料（帧头前后插随机/零/伪造同步字垃圾、帧内截断、400 组 `0xFFFB` 串、尾部 16 KiB / 64 KiB 零区、去 ID3 前导），`mp3_decode` 跑 601 s / 68,747 次执行，零 crash、零超时（`-timeout=10`）、零 artifact。长跑打不到错误路径，必须靠这种靶向语料才压到滑窗与 64 KiB 边界。
+- 关联：05 T23/T96、09 C-37/C-38、`audiodec-core/tests/mp3.rs` 的 `decoder_resyncs_after_garbage_between_frames`、`decoder_stops_after_unrecoverable_garbage`、`garbage_keeps_total_unknown_and_position_untouched`（无索引恒 `None`、扫描不推 position）；`fuzz/fuzz_budget.tsv` 2026-12-18 行。
 
 ### T90 `fill_element` / `data_stream_element` 的 8 位扩展计数取 0 时无符号下溢 `[V]`
 
