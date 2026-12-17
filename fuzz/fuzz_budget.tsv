@@ -40,3 +40,13 @@
 2026-12-17	wav_decode	GitHub Actions run 49973968659	3601	38,057,341 次执行、零 crash、零 artifact；new_units_added 2036
 2026-12-17	wav_decode	合计（含 G4 补跑第一批）	21649	14447 + 7202（补跑两轮各 3601s）= 21649
 2026-12-17	全项目	G4 累计快照（259200s 目标）	145690	mp3 72020 + flac 72021 + wav 21649 = 145690/259200（56.2%），距 72 CPU 小时还差 113510 秒（约 31.5 小时）
+2026-12-17	mp3_decode	GitHub Actions run 49982867392 shard1-4/4（G4 补跑第二批，3601s×4）	14404	829,227 / 2,243,849 / 1,104,272 / 1,125,683 次执行、零 crash、零超时、零 artifact；new_units_added 合计 1017
+2026-12-17	mp3_decode	GitHub Actions run 49982878897 shard1-4/4（G4 补跑第二批，3601s×4）	14404	697,831 / 1,635,482 / 1,907,818 / 2,205,516 次执行、零 crash、零超时、零 artifact；new_units_added 合计 1097
+2026-12-17	mp3_decode	合计（含 G4 补跑第二批）	100828	72020 + 28808 = 100828；仅计 mp3_decode，不与 flac/wav 相加
+2026-12-17	flac_decode	GitHub Actions run 49982867392（4 分片 × 3601s）	14404	201,394 / 206,466 / 206,327 / 147,321 次执行合计、零 crash、零 artifact；new_units_added 合计 3122
+2026-12-17	flac_decode	GitHub Actions run 49982878897（4 分片 × 3601s）	14404	143,222 / 160,010 / 202,112 / 166,133 次执行合计、零 crash、零 artifact；new_units_added 合计 2872
+2026-12-17	flac_decode	合计（含 G4 补跑第二批）	100829	72021 + 28808 = 100829；M2 出口 86400 的 116%
+2026-12-17	wav_decode	GitHub Actions run 49982867392	3601	58,266,960 次执行、零 crash、零 artifact；new_units_added 2274
+2026-12-17	wav_decode	GitHub Actions run 49982878897	3601	59,423,449 次执行、零 crash、零 artifact；new_units_added 2130
+2026-12-17	wav_decode	合计（含 G4 补跑第二批）	28851	21649 + 7202 = 28851
+2026-12-17	全项目	G4 累计快照（259200s 目标）	230508	mp3 100828 + flac 100829 + wav 28851 = 230508/259200（88.9%），距 72 CPU 小时还差 28692 秒（约 7.97 小时）
