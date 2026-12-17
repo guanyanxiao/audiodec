@@ -57,7 +57,7 @@
 2026-12-17	aac_decode	云主机 Linux nightly，10 种子语料冒烟 91s	91	2,338 次执行、零 crash、零 artifact、new_units_added 434；峰值 RSS 375MB，约 25 次/秒（每输入按 4096 帧上限全解），不计入 M3.5 预算
 2026-12-17	aac_decode	GitHub Actions run 50016546772 shard1-4/4（c9600c5）	0	作废：四个分片均在 2m56s–17m20s 崩溃，同一缺陷（ics.rs FIL/DSE 扩展计数 0 下溢，见 05 T90），不计入 M3.5 配额
 2026-12-17	flac_decode	GitHub Actions run 50016546772 shard1/4（c9600c5）	0	作废：R-01 阈值首版误报（101532us>100000us），非真实挂起，见 05 T89；修正后重跑
-2026-12-17	aac_decode	GitHub Actions run 50025912374 shard1-4/4（adc5723，3601s×4）	14405	98,884 / 90,574 / 139,483 / 177,640 次执行合计 506,581、零 crash、零超时、零 artifact；new_units_added 合计 13,033；M3.5 配额首批有效入账（此前两轮作废）
+2026-12-17	aac_decode	GitHub Actions run 50025912374 shard1-4/4（adc5723，3601s×4）	14405	98,884 / 90,574 / 139,483 / 177,640 次执行合计 506,581、零 crash、零超时、零 artifact；new_units_added 合计 13,033；M3.5 配额首批进度入账（此前两轮作废；按真实秒数累计，非出口合格证据）
 2026-12-17	aac_decode	合计（M3.5 配额进度）	14405	14405/43200 秒（33.3%），距 12 CPU 小时还差 28,795 秒（约 8.0 小时）
 2026-12-17	mp3_decode	GitHub Actions run 50025912374（4 分片 × 3601s）	14404	1,850,028 / 1,048,149 / 1,494,981 / 2,062,926 次执行合计 6,456,084、零 crash、零超时、零 artifact；new_units_added 合计 810
 2026-12-17	wav_decode	GitHub Actions run 50025912374	3601	33,245,556 次执行、零 crash、零超时、零 artifact；new_units_added 2,264
