@@ -15,10 +15,19 @@ use std::time::Instant;
 /// fuzz 输入最长不过几十 KB，正常 MP3 远达不到；超限说明解码器丢失了终止条件。
 const MAX_SAMPLES: u64 = 8_000_000;
 
-/// 单次读取的耗时预算：100 ms（1024 采样 @44.1k/48k 基准，单次调用产出不超过一帧，
-/// 故对更长的帧只会更严格）。挂起与 panic 同等严重，纯崩溃检测抓不到「进程卡死」。
-/// 调整阈值只允许因硬件基准变化，且必须在 05 记原因与前后值。
+/// 单次读取的耗时预算基准：1024 采样 = 100 ms（44.1k/48k），按本次返回的样点数等比换算，
+/// 不足 1024 按 1024 计（缓冲解码器一次调用可能解一整块，返回值却很小）。
+/// 挂起与 panic 同等严重，纯崩溃检测抓不到「进程卡死」。
+/// 调整阈值只允许因硬件基准变化，且必须在 05 记原因与前后值（当前记录见 05 T89）。
 const FRAME_BUDGET_US: u128 = 100_000;
+
+/// 本次调用按多少采样计预算；`Ok(0)` 与异常按 1024 计。
+fn samples_budget(read: &Result<usize, DecodeError>, nch: usize) -> u128 {
+    match read {
+        Ok(n) if *n >= 1024 => (*n / nch.max(1)) as u128,
+        _ => 1024,
+    }
+}
 
 fn classified(err: DecodeError) -> bool {
     matches!(
@@ -53,9 +62,10 @@ fuzz_target!(|data: &[u8]| {
         let started = Instant::now();
         let read = dec.read_i16(&mut buf16);
         let elapsed = started.elapsed().as_micros();
+        let budget = FRAME_BUDGET_US * samples_budget(&read, nch) / 1024;
         assert!(
-            elapsed <= FRAME_BUDGET_US,
-            "read timeout: {elapsed} us > {FRAME_BUDGET_US} us"
+            elapsed <= budget,
+            "read timeout: {elapsed} us > {budget} us"
         );
         match read {
             Ok(0) => break,

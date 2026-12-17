@@ -55,3 +55,5 @@
 2026-12-17	wav_decode	GitHub Actions run 49992675737	3601	51,629,793 次执行、零 crash、零 artifact；new_units_added 2405
 2026-12-17	全项目	G4 累计快照（259200s 目标）	262917	mp3 115232 + flac 115233 + wav 32452 = 262917/259200（101.4%，第三批已入账）
 2026-12-17	aac_decode	云主机 Linux nightly，10 种子语料冒烟 91s	91	2,338 次执行、零 crash、零 artifact、new_units_added 434；峰值 RSS 375MB，约 25 次/秒（每输入按 4096 帧上限全解），不计入 M3.5 预算
+2026-12-17	aac_decode	GitHub Actions run 50016546772 shard1-4/4（c9600c5）	0	作废：四个分片均在 2m56s–17m20s 崩溃，同一缺陷（ics.rs FIL/DSE 扩展计数 0 下溢，见 05 T90），不计入 M3.5 配额
+2026-12-17	flac_decode	GitHub Actions run 50016546772 shard1/4（c9600c5）	0	作废：R-01 阈值首版误报（101532us>100000us），非真实挂起，见 05 T89；修正后重跑

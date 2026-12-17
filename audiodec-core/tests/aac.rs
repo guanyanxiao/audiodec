@@ -256,7 +256,9 @@ use audiodec_core::decoders::aac::adts::AdtsFrames as Frames;
 use audiodec_core::decoders::aac::bits::BitReader;
 use audiodec_core::decoders::aac::frame::{self, FrameDecoder};
 use audiodec_core::decoders::aac::huffman::{decode_sf_symbol, decode_spectral, sf_codeword};
-use audiodec_core::decoders::aac::ics::{parse_block, parse_head, ElementHead, ElementId};
+use audiodec_core::decoders::aac::ics::{
+    parse_block, parse_element, parse_head, ElementHead, ElementId,
+};
 use audiodec_core::decoders::aac::ics::{
     parse_section_data, BandCodebooks, IcsInfo, WindowSequence, MAX_GROUPS,
 };
@@ -527,6 +529,22 @@ fn real_frames_have_valid_sections() {
         }
         assert!(bands_total > 0, "{name} 应至少解出一个带");
     }
+}
+
+#[test]
+fn fill_element_zero_escape_count_is_rejected() {
+    // fuzz 实测（2026-12-17）：fill_element 的 8 位扩展计数取 0 时，
+    // `count += esc - 1` 会下溢 panic；规范上 0 也不成立，必须显式判错。
+    let mut bits = BitWriter::new();
+    bits.write(6, 3); // ID_FIL
+    bits.write(15, 4); // 计数 15 → 走扩展
+    bits.write(0, 8); // 扩展计数 0（非法）
+    let buf = bits.finish();
+    let mut br = BitReader::new(&buf);
+    assert_eq!(
+        parse_element(&mut br, 4).err(),
+        Some(DecodeError::InvalidData)
+    );
 }
 
 #[test]

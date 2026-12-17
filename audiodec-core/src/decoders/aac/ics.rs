@@ -459,7 +459,13 @@ pub fn parse_element(
             head.byte_align = br.read(1)? != 0;
             let mut count = br.read(8)? as usize;
             if count == 255 {
-                count += br.read(8)? as usize - 1;
+                // 8 位扩展计数为 0 时，参考实现的无符号减一会回绕成巨大值后判错；
+                // 这里直接判错，避免 `0 - 1` 下溢 panic（fuzz 实测）。
+                let esc = br.read(8)? as usize;
+                count = count
+                    .checked_add(esc)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or(DecodeError::InvalidData)?;
             }
             head.fill_bytes = count as u32;
             if head.byte_align {
@@ -472,7 +478,12 @@ pub fn parse_element(
             // fill_element：4 位计数，15 表示再接 8 位扩展计数
             let mut count = br.read(4)? as usize;
             if count == 15 {
-                count += br.read(8)? as usize - 1;
+                // 同上：扩展计数 0 判错，不许靠无符号回绕兜底。
+                let esc = br.read(8)? as usize;
+                count = count
+                    .checked_add(esc)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or(DecodeError::InvalidData)?;
             }
             head.fill_bytes = count as u32;
             skip_bits(br, count * 8)?;
