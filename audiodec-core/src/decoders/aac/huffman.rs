@@ -77,7 +77,7 @@ pub fn decode_spectral(
             let mut escape = false;
             for (i, slot) in out.iter_mut().enumerate().take(dim) {
                 let value = *vals.get(start + i).ok_or(DecodeError::InvalidData)?;
-                escape |= i16::from(value) == lav && lav > 4;
+                escape |= lav != 0 && i16::from(value) == lav;
                 *slot = i16::from(value);
             }
             return Ok(escape);

@@ -6,5 +6,7 @@ pub mod huffman;
 pub mod hufftab_sf;
 pub mod hufftab_spec;
 pub mod ics;
+pub mod pow43;
 pub mod scf;
 pub mod sfb;
+pub mod spec;

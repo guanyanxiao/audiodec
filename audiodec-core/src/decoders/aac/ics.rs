@@ -53,6 +53,29 @@ impl IcsInfo {
         matches!(self.window_sequence, WindowSequence::EightShort)
     }
 
+    /// 每组的窗数（长窗恒为 1 组 1 窗）。
+    ///
+    /// 组的长度不是 `8/组数`：`grouping` 的 7 个位只表示"相邻两窗是否同组"，
+    /// 所以组长度可以不等长（如 3+1+1+1+1+1），按平均值切分会把谱线写错位置。
+    pub fn group_lengths(&self) -> ([usize; MAX_GROUPS], usize) {
+        let mut lengths = [1usize; MAX_GROUPS];
+        if !self.is_short() {
+            return (lengths, 1);
+        }
+        let mut groups = 0usize;
+        for i in 0..7 {
+            let joined = self.scale_factor_grouping & (1 << (6 - i)) != 0;
+            if joined {
+                if let Some(slot) = lengths.get_mut(groups) {
+                    *slot += 1;
+                }
+            } else {
+                groups += 1;
+            }
+        }
+        (lengths, groups + 1)
+    }
+
     /// 窗组数：八短窗按 `scale_factor_grouping` 合并。
     ///
     /// 该字段的 7 个位依次对应窗 0-1 … 6-7 的边界：位为 1 表示两窗同组，
@@ -200,6 +223,8 @@ pub struct ElementHead {
     pub sections: Option<BandCodebooks>,
     /// 首个声道的比例因子。
     pub scf: Option<super::scf::ScaleFactors>,
+    /// 首个声道的反量化谱线。
+    pub spec: Option<[f32; super::spec::SPECTRUM_LEN]>,
 }
 
 /// 解 `raw_data_block` 开头的第一个元素，直到 `ics_info()` 为止。
@@ -227,6 +252,7 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
         global_gain: None,
         sections: None,
         scf: None,
+        spec: None,
     };
     match id {
         ElementId::Sce | ElementId::Lfe => {
@@ -235,9 +261,15 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
             let ics = IcsInfo::parse(&mut br)?;
             head.global_gain = Some(gain);
             let sections = sections_for(&mut br, &ics, sampling_index)?;
-            head.scf = Some(super::scf::parse_scalefactors(
-                &mut br, &ics, &sections, gain,
+            let scf = super::scf::parse_scalefactors(&mut br, &ics, &sections, gain)?;
+            head.spec = Some(super::spec::decode_spectrum(
+                &mut br,
+                &ics,
+                &sections,
+                &scf,
+                sampling_index,
             )?);
+            head.scf = Some(scf);
             head.sections = Some(sections);
             head.ics = Some(ics);
         }
@@ -263,9 +295,15 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
                 let gain = br.read(8)? as u8;
                 head.global_gain = Some(gain);
                 let sections = sections_for(&mut br, &ics, sampling_index)?;
-                head.scf = Some(super::scf::parse_scalefactors(
-                    &mut br, &ics, &sections, gain,
+                let scf = super::scf::parse_scalefactors(&mut br, &ics, &sections, gain)?;
+                head.spec = Some(super::spec::decode_spectrum(
+                    &mut br,
+                    &ics,
+                    &sections,
+                    &scf,
+                    sampling_index,
                 )?);
+                head.scf = Some(scf);
                 head.sections = Some(sections);
                 head.ics = Some(ics);
             } else {
@@ -273,9 +311,15 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
                 let ics = IcsInfo::parse(&mut br)?;
                 head.global_gain = Some(gain);
                 let sections = sections_for(&mut br, &ics, sampling_index)?;
-                head.scf = Some(super::scf::parse_scalefactors(
-                    &mut br, &ics, &sections, gain,
+                let scf = super::scf::parse_scalefactors(&mut br, &ics, &sections, gain)?;
+                head.spec = Some(super::spec::decode_spectrum(
+                    &mut br,
+                    &ics,
+                    &sections,
+                    &scf,
+                    sampling_index,
                 )?);
+                head.scf = Some(scf);
                 head.sections = Some(sections);
                 head.ics = Some(ics);
             }

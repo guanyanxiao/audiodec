@@ -649,3 +649,67 @@ fn spectral_bad_book_and_short_buffer_rejected() {
         Some(DecodeError::InvalidData)
     );
 }
+
+// ---- S4 前半：频谱数据解码 + 反量化 ----
+
+#[test]
+fn short_window_group_lengths_are_unequal() {
+    // grouping = 0b1110000：窗 0-3 同组，其余各成一窗 → 4+1+1+1+1
+    let ics = IcsInfo {
+        window_sequence: WindowSequence::EightShort,
+        window_shape: false,
+        max_sfb: 0,
+        scale_factor_grouping: 0b111_0000,
+    };
+    let (lengths, groups) = ics.group_lengths();
+    assert_eq!(groups, 5);
+    assert_eq!(&lengths[..5], &[4, 1, 1, 1, 1]);
+    assert_eq!(lengths[..groups].iter().sum::<usize>(), 8);
+
+    // 全合并与全不合并两端
+    let merged = IcsInfo {
+        scale_factor_grouping: 0b111_1111,
+        ..ics
+    };
+    assert_eq!(merged.group_lengths(), ([8, 1, 1, 1, 1, 1, 1, 1], 1));
+    let split = IcsInfo {
+        scale_factor_grouping: 0,
+        ..ics
+    };
+    assert_eq!(split.group_lengths().1, 8);
+}
+
+#[test]
+fn real_frames_spectrum_is_finite_and_not_silent() {
+    for (name, buf) in [
+        ("44.1k/2ch/192k", S_44K_192K),
+        ("44.1k/2ch/128k", S_44K_128K),
+        ("48k/2ch/256k", S_48K_256K),
+        ("22.05k/1ch/64k", S_22K_64K),
+        ("16k/1ch/32k", S_16K_32K),
+    ] {
+        let mut loud_elements = 0usize;
+        for (at, hdr) in Frames::new(buf).expect("起点合法") {
+            let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
+            let head = parse_head(payload, hdr.sampling_index).expect("元素头");
+            if head.ics.is_none() {
+                continue; // FIL/END
+            }
+            let spec = head.spec.expect("必须解出谱线");
+            assert!(
+                spec.iter().all(|v| v.is_finite()),
+                "{name} @{at} 出现 NaN/Inf"
+            );
+            // 反量化后的谱线量级上限：单个分量最大 (2^21)^(4/3) × 2^25 附近，
+            // 这里只守"没有荒唐的巨值"，用来抓位失同步
+            assert!(
+                spec.iter().all(|v| v.abs() < 1e18),
+                "{name} @{at} 谱线量级异常"
+            );
+            if spec.iter().any(|v| *v != 0.0) {
+                loud_elements += 1;
+            }
+        }
+        assert!(loud_elements > 0, "{name} 每帧都全零，解码链路没通");
+    }
+}
