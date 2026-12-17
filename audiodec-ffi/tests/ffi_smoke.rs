@@ -480,6 +480,23 @@ fn open_mp3_memory_and_read() {
     assert_eq!(audio_decoder_get_position(ctx, &mut pos), OK);
     assert_eq!(pos, 4096);
 
+    // 帧内落点的 seek：位储器与合成滤波历史由预热帧补齐（05 T30/T96）。
+    let mut actual = 0u64;
+    assert_eq!(
+        audio_decoder_seek(ctx, 5000, &mut actual),
+        OK,
+        "{}",
+        last_error(ctx)
+    );
+    assert_eq!(actual, 5000);
+    let mut two = [0.0f32; 2];
+    assert_eq!(
+        audio_decoder_read_f32(ctx, two.as_mut_ptr(), 2, &mut written),
+        OK
+    );
+    assert_eq!(written, 2);
+    assert!(two.iter().any(|s| s.abs() > 1e-6), "落点后不应静音");
+
     assert_eq!(audio_decoder_close(ctx), OK);
     audio_decoder_free(ctx);
 }

@@ -32,6 +32,8 @@ use self::granule::{GrInfo, SideInfo};
 const MAX_FRAME_BYTES: usize = 2304;
 /// 位储器上限。
 const RESERVOIR_BYTES: usize = 511;
+/// seek 预热最多回溯的帧数（05 T96）。
+const MAX_WARM_FRAMES: u64 = 32;
 
 /// MP3 解码器。
 pub struct Mp3Decoder {
@@ -54,6 +56,18 @@ pub struct Mp3Decoder {
     ist_pos: [[u8; 40]; 2],
     total_frames: Option<u64>,
     position_frames: u64,
+    /// 首帧字节偏移（ID3v2 之后）。
+    audio_start: u64,
+    /// 已解出的帧数（下一待解帧的序号）。
+    frame_index: u64,
+    /// LAME 编码器延迟（样点），只在该标签存在时非 0。
+    delay_samples: u32,
+    /// LAME 尾部填充（样点）。
+    padding_samples: u32,
+    /// 待丢弃的输出样点（开头的 delay 裁剪）。
+    skip_out: u64,
+    /// 不可 seek 时 `open()` 已读走、留给 `decode_one` 的首帧头。
+    pending: Option<[u8; 4]>,
 }
 
 /// 解一帧所需的状态（从 `Mp3Decoder` 里拆出来，便于与解码器本身分离借用）。
@@ -96,6 +110,12 @@ impl Mp3Decoder {
             ist_pos: [[0u8; 40]; 2],
             total_frames: None,
             position_frames: 0,
+            audio_start: 0,
+            frame_index: 0,
+            delay_samples: 0,
+            padding_samples: 0,
+            skip_out: 0,
+            pending: None,
         }
     }
 
@@ -130,6 +150,12 @@ impl Mp3Decoder {
         self.reservoir_len = 0;
         self.total_frames = None;
         self.position_frames = 0;
+        self.audio_start = 0;
+        self.frame_index = 0;
+        self.delay_samples = 0;
+        self.padding_samples = 0;
+        self.skip_out = 0;
+        self.pending = None;
     }
 
     /// 读满 `buf`；EOF 返回 `false`。
@@ -171,6 +197,96 @@ impl Mp3Decoder {
         Ok(())
     }
 
+    /// 扫描时读一帧并取 `main_data_begin`（不解码）；EOF 返回 `None`。
+    fn scan_one(&mut self) -> Result<Option<(FrameHeader, usize)>, DecodeError> {
+        let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
+        let mut h4 = [0u8; 4];
+        if !Self::read_full(src.as_mut(), &mut h4)? {
+            return Ok(None);
+        }
+        let hdr = FrameHeader::parse(h4)?;
+        let len = hdr.frame_len;
+        if len <= hdr.header_and_crc() || len > MAX_FRAME_BYTES {
+            return Err(DecodeError::InvalidData);
+        }
+        {
+            let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
+            let frame = self.frame_buf.get_mut(..len).ok_or(DecodeError::Internal)?;
+            let (head, body) = frame.split_at_mut(4);
+            head.copy_from_slice(&h4);
+            if !Self::read_full(src.as_mut(), body)? {
+                return Ok(None);
+            }
+        }
+        let payload = self
+            .frame_buf
+            .get(hdr.header_and_crc()..len)
+            .ok_or(DecodeError::Internal)?;
+        let mdb = BitReader::new(payload).peek(9) as usize;
+        Ok(Some((hdr, mdb)))
+    }
+
+    /// 从首帧扫到目标编码帧，返回最近 `mdb == 0` 的预热帧（帧号、字节偏移）。
+    ///
+    /// 上限 `MAX_WARM_FRAMES` 帧：`main_data_begin` 最多 511 字节，128 kbps 立体声
+    /// 每帧约 380 字节，3 帧够用；低码率单声道每帧只有几十字节时要更多帧，所以按
+    /// "回溯到 `mdb == 0`"实现，而不是写死 3 帧（见 05 T96）。
+    fn locate_warm(&mut self, enc: u64) -> Result<(u64, u64), DecodeError> {
+        let start = self.audio_start;
+        let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
+        src.seek(SeekFrom::Start(start))
+            .map_err(DecodeError::from_source)?;
+        let mut off = start;
+        let mut idx = 0u64;
+        let mut last_zero: Option<(u64, u64)> = None;
+        let mut ring = [(0u64, 0u64); MAX_WARM_FRAMES as usize + 1];
+        loop {
+            if idx > enc {
+                break;
+            }
+            if let Some(slot) = ring.get_mut((idx % (MAX_WARM_FRAMES + 1)) as usize) {
+                *slot = (idx, off);
+            }
+            let Some((hdr, mdb)) = self.scan_one()? else {
+                break;
+            };
+            if idx == enc {
+                break;
+            }
+            if mdb == 0 {
+                last_zero = Some((idx, off));
+            }
+            off = off.saturating_add(hdr.frame_len as u64);
+            idx += 1;
+        }
+        let warm = match last_zero {
+            Some((f, o)) if enc.saturating_sub(f) <= MAX_WARM_FRAMES => (f, o),
+            _ => {
+                let f = enc.saturating_sub(MAX_WARM_FRAMES);
+                ring.get((f % (MAX_WARM_FRAMES + 1)) as usize)
+                    .copied()
+                    .unwrap_or((0, start))
+            }
+        };
+        Ok(warm)
+    }
+
+    /// 冷启动到指定帧（位储器、重叠、合成滤波历史全部归零）。
+    fn restart_at(&mut self, off: u64, frame: u64) -> Result<(), DecodeError> {
+        let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
+        src.seek(SeekFrom::Start(off))
+            .map_err(DecodeError::from_source)?;
+        self.reservoir_len = 0;
+        self.pcm = Vec::new();
+        self.pcm_pos = 0;
+        self.grbuf = [0.0; 2 * 576];
+        self.overlap = [0.0; 2 * 288];
+        self.qmf = [0.0; 15 * 64];
+        self.ist_pos = [[0u8; 40]; 2];
+        self.frame_index = frame;
+        Ok(())
+    }
+
     /// 解一帧；成功返回 `true`，码流结束返回 `false`。
     #[allow(
         clippy::indexing_slicing,
@@ -179,12 +295,15 @@ impl Mp3Decoder {
     )]
     fn decode_one(&mut self) -> Result<bool, DecodeError> {
         let mut hdr_bytes = [0u8; 4];
-        let hdr = {
-            let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
-            if !Self::read_full(src.as_mut(), &mut hdr_bytes)? {
-                return Ok(false);
+        let hdr = match self.pending.take() {
+            Some(h4) => FrameHeader::parse(h4)?,
+            None => {
+                let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
+                if !Self::read_full(src.as_mut(), &mut hdr_bytes)? {
+                    return Ok(false);
+                }
+                FrameHeader::parse(hdr_bytes)?
             }
-            FrameHeader::parse(hdr_bytes)?
         };
         let len = hdr.frame_len;
         if len <= 4 || len > MAX_FRAME_BYTES {
@@ -284,6 +403,7 @@ impl Mp3Decoder {
             sample_format: SampleFormat::Float,
             channel_mask: None,
         };
+        self.frame_index += 1;
         Ok(true)
     }
 }
@@ -460,6 +580,11 @@ impl Decoder for Mp3Decoder {
             src.seek(SeekFrom::Start(start))
                 .map_err(DecodeError::from_source)?;
         }
+        self.audio_start = frame_start_pos;
+        self.frame_index = 0;
+        // 不可 seek：`open()` 读走的首帧头不能丢，交给 `decode_one`（05 T96）。
+        self.pending = frame_start.is_none().then_some(hdr_bytes);
+        self.skip_out = u64::from(self.delay_samples);
         self.state = DecoderState::Opened;
         Ok(())
     }
@@ -491,28 +616,100 @@ impl Decoder for Mp3Decoder {
 
     #[allow(clippy::indexing_slicing)]
     fn read_f32(&mut self, buffer: &mut [f32]) -> Result<usize, DecodeError> {
+        let nch = usize::from(self.pcm_fmt.channels).max(1);
         let mut out = 0usize;
         while out < buffer.len() {
             if self.pcm_pos >= self.pcm.len() && !self.decode_one()? {
                 break;
             }
-            let avail = self.pcm.len() - self.pcm_pos;
-            let want = (buffer.len() - out).min(avail);
+            // LAME 编码器延迟不属可播放区间（05 T35）：开头按样点丢弃，不计入 position。
+            if self.skip_out > 0 {
+                let avail = (self.pcm.len() - self.pcm_pos) as u64;
+                let drop = self.skip_out.min(avail) as usize;
+                self.pcm_pos += drop;
+                self.skip_out -= drop as u64;
+                if self.pcm_pos >= self.pcm.len() {
+                    continue;
+                }
+            }
+            let mut want = (buffer.len() - out).min(self.pcm.len() - self.pcm_pos);
+            // 尾部填充同理：有 LAME 填充时才按可播放帧数截断。
+            if self.padding_samples > 0 {
+                if let Some(total) = self.total_frames {
+                    let left = total.saturating_sub(self.position_frames);
+                    let cap =
+                        usize::try_from(left.saturating_mul(nch as u64)).unwrap_or(usize::MAX);
+                    want = want.min(cap);
+                    if want == 0 {
+                        break;
+                    }
+                }
+            }
             for k in 0..want {
                 buffer[out + k] = self.pcm.get(self.pcm_pos + k).copied().unwrap_or(0.0);
             }
             self.pcm_pos += want;
             out += want;
         }
-        let nch = usize::from(self.pcm_fmt.channels).max(1);
         if out > 0 {
             self.position_frames += (out / nch) as u64;
         }
         Ok(out)
     }
 
-    fn seek(&mut self, _frame: u64) -> Result<u64, DecodeError> {
-        Err(DecodeError::Unsupported)
+    fn seek(&mut self, frame: u64) -> Result<u64, DecodeError> {
+        if self.state != DecoderState::Opened {
+            return Err(DecodeError::NotOpen);
+        }
+        let spf = self.hdr.samples_per_frame as u64;
+        let target = self.total_frames.map_or(frame, |t| frame.min(t));
+        // T35/C-13：对外是"可播放帧"，落到编码帧要加回 delay。
+        let abs = target.saturating_add(u64::from(self.delay_samples));
+        let enc = abs / spf;
+        let in_frame = usize::try_from(abs % spf).map_err(|_| DecodeError::Internal)?;
+        let nch = usize::from(self.pcm_fmt.channels).max(1);
+        let seekable = self.src.as_ref().ok_or(DecodeError::NotOpen)?.is_seekable();
+
+        if !seekable && enc < self.frame_index.saturating_sub(1) {
+            return Err(DecodeError::Unsupported);
+        }
+        // 落在已解出的当前帧内：只移游标。
+        if enc + 1 == self.frame_index && !self.pcm.is_empty() {
+            let off = in_frame * nch;
+            if off > self.pcm.len() {
+                return Err(DecodeError::Internal);
+            }
+            self.pcm_pos = off;
+            self.skip_out = 0;
+            self.position_frames = target;
+            return Ok(target);
+        }
+        if seekable && (enc + 1 < self.frame_index || enc > self.frame_index + 64) {
+            // 远距离或回退：扫描帧头找到 mdb==0 的预热帧再冷启动（05 T30）。
+            let (warm_frame, warm_off) = self.locate_warm(enc)?;
+            self.restart_at(warm_off, warm_frame)?;
+        }
+        // 顺序解到目标帧前：PCM 全部丢弃，只为补齐位储器与合成滤波历史。
+        while self.frame_index < enc {
+            if !self.decode_one()? {
+                self.position_frames = self.total_frames.unwrap_or(self.position_frames);
+                self.pcm_pos = self.pcm.len();
+                return Ok(self.position_frames);
+            }
+            self.pcm_pos = self.pcm.len();
+        }
+        if self.frame_index == enc && !self.decode_one()? {
+            self.position_frames = self.total_frames.unwrap_or(self.position_frames);
+            return Ok(self.position_frames);
+        }
+        let off = in_frame * nch;
+        if off > self.pcm.len() {
+            return Err(DecodeError::Internal);
+        }
+        self.pcm_pos = off;
+        self.skip_out = 0;
+        self.position_frames = target;
+        Ok(target)
     }
 
     fn get_position(&self) -> u64 {
@@ -556,6 +753,8 @@ impl Mp3Decoder {
         if let Some(p) = self.frame_buf.get(start..len) {
             if let Some(tag) = parse_vbr(p) {
                 self.total_frames = tag.playable_frames(hdr.samples_per_frame);
+                self.delay_samples = tag.delay;
+                self.padding_samples = tag.padding;
             }
         }
     }

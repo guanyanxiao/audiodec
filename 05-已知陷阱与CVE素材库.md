@@ -704,6 +704,21 @@
 - 必守：凡是"先读头、再补读整帧"的两段式读法，缓冲区起点必须与解析函数约定一致；测试要断言真实样本的 `get_total_frames()` 为 `Some(帧数×spf−delay−padding)`，只测 `parse_vbr()` 截片段会漏掉这类整体错位。
 - 关联：05 T35、09 C-27、`audiodec-core/tests/mp3.rs`、`audiodec-ffi/tests/ffi_smoke.rs` 的 `open_mp3_memory_and_read`。
 
+### T96 MP3 `seek` 的预热起点、不可 seek 源的首帧头、delay 裁剪 `[V]`
+
+- 现象（三件事一起暴露）：
+  1. `seek` 原样返回 `Unsupported`，播放器只能重开；而"只消费字节跳到目标帧"是错的——`main_data_begin` 会回指前 1–2 帧的主数据（T30/C-12），跳过去直接解会静音或爆音。
+  2. 不可 seek 源（`StreamSource`）根本放不出声音：`open()` 读走 4 字节首帧头后没有还回，`decode_one()` 从帧体起点再读 4 字节当帧头 → `InvalidData`。此前只用可 seek 源测过，缺陷一直藏着。
+  3. `delay/padding` 只参与 `total_frames` 计算，解码侧不裁剪；于是 `seek(f)` 的 `abs = f + delay` 与"position 不含 delay"（T35/C-13）无法同时成立。
+- 处置：
+  - 定位：从 `audio_start` 顺序扫帧头（只读整帧拿 `main_data_begin`，不解码），取不晚于目标帧前一帧的最近 `mdb == 0` 帧作预热起点；回退上限 `MAX_WARM_FRAMES = 32`，超过则取"目标帧 −32"兜底。C-12 写的"保守 3 帧"按 128 kbps 立体声（≈381 B/帧）成立，低码率不成立：`t_d.mp3`（56 kbps，≈161 B/帧）需 4 帧，`t_e.mp3`（24 kbps 单声道）主数据 ≈203 B/帧 → 见 09 C-39 草案。
+  - 预热：从起点顺序解到目标帧前一帧，PCM 全丢、不推进 position；落点帧正常输出，帧内落点直接摆游标。合成滤波的 15×64 历史需要整 1 帧（960 < 1152）才能与顺序解码一致，所以"至少解 1 帧前置"是硬要求，不是优化。
+  - 不可 seek：`open()` 读走的首帧头存在 `pending: Option<[u8;4]>` 里交给 `decode_one()`；这类源只允许前向 seek（回退返回 `Unsupported`）。
+  - delay 裁剪：`read_f32` 开头按 `delay_samples` 丢样点，`padding_samples > 0` 时才按 `total_frames` 截尾；无 LAME 标签时两者恒 0，六样本输出不变（C-27 基线不受影响）。
+- 实测：4 份真实样本（44.1k 立体声 / 48k 立体声 / 22.05k 立体声 / 8k 单声道）× 4 个落点（0、帧内 1500、中点、末段）——落点起 **逐位相等**，比 09 C-38 的"第 2 帧起逐位"更严；`seek` 越界钳到 `total_frames`。
+- 必守：预热起点不许写死 3 帧、也不许跳过预热直接解；不可 seek 源的首帧头必须显式交接；delay 裁剪与 `total_frames` 必须同源（同一个 LAME 标签），禁止硬编码 1105/576。
+- 关联：05 T30/T35、09 C-12/C-13/C-38/C-39、`audiodec-core/tests/mp3.rs` 的 `decoder_seek_matches_sequential_on_every_seed`、`decoder_forward_only_on_stream_source`。
+
 ### T90 `fill_element` / `data_stream_element` 的 8 位扩展计数取 0 时无符号下溢 `[V]`
 
 - 现象：fuzz 首轮（2026-12-17，CI run 50016546772）`aac_decode` 四个分片全部崩溃，栈顶同一行：`ics.rs` 的 `count += br.read(8)? as usize - 1`，`0 - 1` 下溢 panic（fuzz 构建开着 overflow check，release 会静默回绕成天文数字去 `skip_bits`）。
@@ -734,6 +749,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.24 | 2026-12-18 | 第十编（新增 T96） | T96：MP3 `seek` 预热起点（回溯 `mdb==0`，上限 32 帧）、不可 seek 源首帧头交接、LAME `delay/padding` 在解码侧裁剪；记 4 样本 × 4 落点逐位相等 | 09 C-38/C-39 草案；`decoder_seek_matches_sequential_on_every_seed` |
 | v1.21 | 2026-12-17 | 第十编（新增 T93）、第八编之外无改动 | T93：AAC 探测接入的两帧判据与其代价（单帧流/ADIF 不被识别、8 KiB 预算外判据不足），并记「不许放宽成单帧头」 | 09 C-30 第 7 项；5 份真实样本 + 三类负样本实测 |
 | v1.20 | 2026-12-17 | 第十编（T19 补实测反例，新增 T92） | T19：`bits()` 上限 32→33 的实测反例（32-bit 立体声侧声道 33 位），补自建码流回归；T92：WAV `data` 长度越界钳制策略（09 C-36）及与 ffmpeg 的逐字节证据 | 外部独立审查 F1；本仓实测 |
 | v1.19 | 2026-12-17 | 第十编（新增 T91） | T91：挂起预算改为 `max(1 s, 100 ms×样点/1024)`，理由是 flac 逐字节重同步的工作量由输入字节数驱动、按样点等比会把合法扫描判成挂起（三个不同样本在三个分片上 1.07 倍越界，本地 ASan 60–130 ms 跑完）；预算公式收敛到 `fuzz/src/lib.rs` 一处 | 09 C-35 R-01；CI run 50025912374 三个 flac 分片日志 + 项目外探针逐调用计时 |

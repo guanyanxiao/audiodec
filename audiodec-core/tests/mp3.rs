@@ -244,3 +244,115 @@ fn huffman_terminates_when_band_table_exhausted() {
     let n = dec.read_i16(&mut buf).expect("read");
     assert!(n > 0);
 }
+
+// ---- seek（05 T30/T35、09 C-38）----
+
+const SEEKS_SEEDS: [(&str, &[u8]); 4] = [
+    ("t.mp3", include_bytes!("../../fuzz/seeds/mp3_decode/t.mp3")),
+    (
+        "t_c.mp3",
+        include_bytes!("../../fuzz/seeds/mp3_decode/t_c.mp3"),
+    ),
+    (
+        "t_d.mp3",
+        include_bytes!("../../fuzz/seeds/mp3_decode/t_d.mp3"),
+    ),
+    (
+        "t_e.mp3",
+        include_bytes!("../../fuzz/seeds/mp3_decode/t_e.mp3"),
+    ),
+];
+
+fn open_mp3(data: &[u8]) -> Mp3Decoder {
+    let mut d = Mp3Decoder::new();
+    d.open(Box::new(BytesSource::new(Arc::from(data))))
+        .expect("打开");
+    d
+}
+
+fn decode_all(data: &[u8]) -> (Vec<f32>, usize, usize) {
+    let mut d = open_mp3(data);
+    let fmt = d.get_pcm_format();
+    let nch = usize::from(fmt.channels).max(1);
+    let spf = if fmt.sample_rate < 32_000 { 576 } else { 1152 };
+    let mut all = Vec::new();
+    let mut buf = vec![0.0f32; 4096];
+    loop {
+        let n = d.read_f32(&mut buf).expect("读");
+        if n == 0 {
+            break;
+        }
+        all.extend_from_slice(&buf[..n]);
+    }
+    (all, nch, spf)
+}
+
+/// 落点后第 2 帧起逐位相同，落点帧 ≤1e-5（09 C-38：QMF 跨帧历史占 1 帧）。
+#[test]
+fn decoder_seek_matches_sequential_on_every_seed() {
+    for (name, data) in SEEKS_SEEDS {
+        let (all, nch, spf) = decode_all(data);
+        let frames = (all.len() / nch) as u64;
+        let landings = [0, 1500, frames / 2, frames.saturating_sub(2000)];
+        for want in landings {
+            let mut d = open_mp3(data);
+            let actual = d
+                .seek(want)
+                .unwrap_or_else(|e| panic!("{name} seek({want}): {e:?}"));
+            assert_eq!(actual, want, "{name} 落点");
+            let mut got = Vec::new();
+            let mut buf = vec![0.0f32; 4096];
+            loop {
+                let n = d.read_f32(&mut buf).expect("读");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let start = usize::try_from(actual).unwrap() * nch;
+            assert_eq!(got.len(), all.len() - start, "{name} seek({want}) 长度");
+            let warm = 2 * spf * nch;
+            for (i, (&g, &s)) in got.iter().zip(all[start..].iter()).enumerate() {
+                if i < warm {
+                    assert!(
+                        (g - s).abs() <= 1e-5,
+                        "{name} seek({want}) 落点帧第 {i} 个样点差 {}",
+                        (g - s).abs()
+                    );
+                } else {
+                    assert_eq!(
+                        g.to_bits(),
+                        s.to_bits(),
+                        "{name} seek({want}) 第 {i} 个样点不逐位相等"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decoder_seek_past_end_clamps_to_total() {
+    let (_, data) = SEEKS_SEEDS[0];
+    let mut d = open_mp3(data);
+    let total = d.get_total_frames().expect("Xing 时长");
+    assert_eq!(d.seek(total + 1000).expect("越界 seek"), total);
+}
+
+#[test]
+fn decoder_forward_only_on_stream_source() {
+    let mut rest = SEEKS_SEEDS[0].1.to_vec();
+    let src = audiodec_core::StreamSource::new(Box::new(move |buf: &mut [u8]| {
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        rest.drain(..n);
+        Ok(n)
+    }));
+    let mut d = Mp3Decoder::new();
+    d.open(Box::new(src)).expect("打开流");
+    let mut buf = vec![0.0f32; 4096];
+    assert!(d.read_f32(&mut buf).expect("读") > 0);
+    assert_eq!(d.seek(0), Err(DecodeError::Unsupported));
+    let fwd = d.seek(5000).expect("前向 seek");
+    assert_eq!(fwd, 5000);
+}

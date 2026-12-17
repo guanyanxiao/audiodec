@@ -17,7 +17,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 |---|---|---|---|
 | WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE | 完整 | RF64/BW64、RIFX、ALaw/µLaw、ADPCM、MP3-in-WAV |
 | FLAC | 原生 FLAC（RFC 9639） | 完整 | Ogg-FLAC、bps > 32 |
-| MP3 | MPEG-1/2/2.5 **Layer III** | 解码完整（bit-exact 对拍）+ **统一入口与 FFI 已接**（`Mp3Decoder`） | 帧对齐 `seek`、坏帧重同步（M3 收尾，`seek` 现返回 `UNSUPPORTED`）、Layer I/II、free-format 码率 |
+| MP3 | MPEG-1/2/2.5 **Layer III** | 解码完整（bit-exact 对拍）+ 统一入口/FFI 已接 + **采样精确 `seek`**（位储器预热，落点与顺序解码逐位相同） | 坏帧重同步（M3 收尾）、Layer I/II、free-format 码率 |
 | AAC | ADTS / **LC profile**（ADIF 待核） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **探测层与统一入口已接**（两帧头判据见 05 T93；`AacDecoder` 实现 `Decoder`，FFI 可开） | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装；单帧流与 ADIF 探测不出 |
 
 ## 已知限制（必须提前知道）
@@ -25,8 +25,8 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **不做整流校验**：不解 STREAMINFO 的 MD5（需两遍解码，与流式/内存预算冲突）。
 - **不做位深以外的音频处理**：不重采样、不改声道。位深/样本类型转换只经 `read_i16` / `read_i32` / `read_f32` 三条固定规则，`get_pcm_format()` 报的是**源原生格式**。
 - **位置单位统一为采样帧**：`seek`/`get_position`/`get_total_frames` 都是"帧"，`read_*` 返回交织样本元素数（声道数的整数倍）。
-- **MP3 的 `seek` 与坏帧重同步尚未实现**：当前 `seek()` 返回 `UNSUPPORTED`、`get_total_frames()` 仅在 Xing/VBRI 存在时给出（T95 已修好索引读取偏移）；遇到坏帧直接返回 `InvalidData` 而不尝试重同步（T23 口径待补齐）。这是 M3 收尾项，不是口径差异。
-- **有损格式的 seek 目标是帧对齐近似值**（实现后）：误差 ≤1 个 MP3 帧（=1152 采样帧，44.1kHz 下 ≈26.1ms；MPEG-2/2.5 为 576 采样帧，≈52.2ms）；返回值是实际落点，不会越过请求位置。
+- **MP3 的坏帧重同步尚未实现**：`seek()` 已可用且采样精确——先回溯到最近 `main_data_begin == 0` 的帧（上限 32 帧）补齐位储器与合成滤波历史，落点帧与顺序解码逐位相同；`get_total_frames()` 仅在 Xing/VBRI 存在时给出，**无周边索引时长度未知**（既定语义，不是缺陷）；遇到坏帧直接返回 `InvalidData` 而不尝试重同步（T23 口径待补齐，M3 收尾项）。LAME `delay/padding` 只在标签存在时裁剪，与 `total_frames` 同源。
+- **MP3 的 `seek` 代价与文件大小成正比**：每次远距离 seek 都会从文件头扫一遍帧头（只读帧头与侧信息，不解码），不建内存索引；不可 seek 的流只能前向 seek，回退返回 `UNSUPPORTED`。
 - **AAC 已进统一入口，限制如下**：`probe()` 按 09 C-30 第 7 项用「合法 ADTS 头 + 按其帧长定位到的第二帧头也合法」判定，因此**单帧流和超过 8185 字节的单帧探测不出**，ADIF 未被识别（语义待核定）。`AacDecoder` 已实现 `Decoder`：只解 LC（Main/SSR/LTP、SBR/PS 一律 `UNSUPPORTED`），只收单/双声道与单块帧（`raw_blocks != 0` 拒绝），ADTS 无索引故 `total_frames` 恒 `None`，尾帧不足一整帧按流结束（截断录音可播）。`seek` 帧对齐且精确：落点前先解前置帧补 IMDCT 重叠，落点帧与顺序解码逐位相同；带 PNS 噪声带的落点帧因噪声种子起点不同有 ≤1e-5 残差，之后各帧恢复逐位相同。非可 seek 源只能前向 seek。
 - **FLAC 的大块 × 多声道组合会被拒绝**：`blocksize × channels` 超出预算表时 `open()` 返回 `UNSUPPORTED`，不静默降级。
 - **FLAC 32-bit 立体声走 33 位侧声道**：mid/left/right-side 的侧声道位宽 = bps+1 = 33（RFC 9639 §9.2.2），已支持并有单测；与真实 `flac -8 --lax` 样本逐字节对拍通过。
