@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use audiodec_core::{
     probe, AacDecoder, AudioSource, BytesSource, DecodeError, Decoder, DecoderState, FlacDecoder,
-    Format, SourceError, StreamSource, WavDecoder,
+    Format, Mp3Decoder, SourceError, StreamSource, WavDecoder,
 };
 use audiodec_io::FileSource;
 
@@ -146,10 +146,15 @@ impl AudioDecoderContext {
                     Err(err) => self.fail(err, "open"),
                 }
             }
-            // MP3 尚未交付；明确上报"未实现"，不得假装成功（00 第五编）。
-            other => {
-                self.format_label = other.as_str();
-                self.flag("open", error::reason::FORMAT_NOT_IMPLEMENTED, UNSUPPORTED)
+            Format::Mp3 => {
+                let mut decoder = Mp3Decoder::new();
+                match decoder.open(Box::new(src)) {
+                    Ok(()) => {
+                        self.decoder = Box::new(decoder);
+                        OK
+                    }
+                    Err(err) => self.fail(err, "open"),
+                }
             }
         }
     }

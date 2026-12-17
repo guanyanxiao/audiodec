@@ -182,6 +182,23 @@ fn no_index_means_unknown_total() {
     );
 }
 
+/// T95：`open()` 的补读段必须把缓冲起点对齐到帧头，否则 Xing 索引静默丢失。
+#[test]
+fn open_reports_total_frames_from_xing() {
+    let header = hdr_m1_128_stereo();
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let mut frame = vec![0u8; h.frame_len];
+    frame[..4].copy_from_slice(&header);
+    let idx = h.header_and_crc() + h.side_info_len;
+    frame[idx..idx + 4].copy_from_slice(b"Xing");
+    frame[idx + 4..idx + 8].copy_from_slice(&1u32.to_be_bytes()); // flags: frames 有效
+    frame[idx + 8..idx + 12].copy_from_slice(&40u32.to_be_bytes());
+    let mut d = Mp3Decoder::new();
+    d.open(Box::new(BytesSource::new(Arc::from(&frame[..]))))
+        .expect("打开");
+    assert_eq!(d.get_total_frames(), Some(40 * 1152));
+}
+
 #[test]
 fn probe_detects_raw_mp3() {
     let raw = [0xFF, 0xFB, 0x90, 0x00, 0x00, 0x00];

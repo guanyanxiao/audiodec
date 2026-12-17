@@ -386,7 +386,7 @@ impl Decoder for Mp3Decoder {
         }
         let unread = have.saturating_sub(tag);
         let frame_start_pos: u64;
-        let hdr = {
+        let hdr_bytes = {
             let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
             if tag > have {
                 Mp3Decoder::skip_bytes(src.as_mut(), (tag - have) as u64)?;
@@ -411,7 +411,7 @@ impl Decoder for Mp3Decoder {
                 h4
             }
         };
-        let hdr = FrameHeader::parse(hdr).inspect_err(|_e| {
+        let hdr = FrameHeader::parse(hdr_bytes).inspect_err(|_e| {
             self.free();
         })?;
         if hdr.frame_len <= 4 || hdr.frame_len > MAX_FRAME_BYTES {
@@ -444,7 +444,12 @@ impl Decoder for Mp3Decoder {
             let mut ok = false;
             {
                 let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
-                if let Some(body) = self.frame_buf.get_mut(..len) {
+                // 缓冲从帧头算起（T95）；无 ID3 时游标可能停在前导 10 字节之后，显式对齐到帧体。
+                src.seek(SeekFrom::Start(start + 4))
+                    .map_err(DecodeError::from_source)?;
+                if let Some(frame) = self.frame_buf.get_mut(..len) {
+                    let (head, body) = frame.split_at_mut(4);
+                    head.copy_from_slice(&hdr_bytes);
                     ok = Mp3Decoder::read_full(src.as_mut(), body)?;
                 }
             }

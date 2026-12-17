@@ -696,6 +696,14 @@
 - 必守：seek 不许回退成"只消费字节"的省事写法；新增测试必须同时断言"落点帧 ≤1e-5"与"落点之后逐位相同"（后者才证明无状态漂移）。
 - 关联：05 T79-T81、09 C-30、07 第五编、`audiodec-core/tests/aac.rs` 的 `decoder_seek_is_exact_on_every_real_sample`。
 
+### T95 MP3 首帧索引（Xing/Info/VBRI）探测偏 4 字节，`total_frames` 对真实文件恒为 `None` `[V]`
+
+- 现象：T35 规定的"可播放帧数"在 5 份真实 MP3 上全部报 `None`（`total_frames` 未知），而 `mp3scan` 同一文件能读出 `frames=Some(40)`；播放器只能把时长当未知。
+- 成因：`open()` 里帧头已先读走 4 字节，随后补读整帧时把 `len` 个字节读进 `frame_buf[..len]`——缓冲首字节其实是帧体的第 0 字节，整帧少 4 字节且错位；`parse_first_frame_vbr()` 按"缓冲从帧头算起"去 `header_and_crc() + side_info_len` 取索引区，落到索引区末尾 4 字节之后，`Xing` 魔数自然匹配不上，静默返回 `None`。
+- 处置：缓冲改为完整一帧——先 `split_at_mut(4)` 拷回已读的帧头，再从帧体起点补读 `len - 4` 字节；`Xing`/`Info`/`VBRI` 与 LAME 延迟填充全部恢复。t.mp3 实测 `frames=40` → `total_frames = 40 × 1152 = 46080`（T35 口径，不含 delay/padding）。
+- 必守：凡是"先读头、再补读整帧"的两段式读法，缓冲区起点必须与解析函数约定一致；测试要断言真实样本的 `get_total_frames()` 为 `Some(帧数×spf−delay−padding)`，只测 `parse_vbr()` 截片段会漏掉这类整体错位。
+- 关联：05 T35、09 C-27、`audiodec-core/tests/mp3.rs`、`audiodec-ffi/tests/ffi_smoke.rs` 的 `open_mp3_memory_and_read`。
+
 ### T90 `fill_element` / `data_stream_element` 的 8 位扩展计数取 0 时无符号下溢 `[V]`
 
 - 现象：fuzz 首轮（2026-12-17，CI run 50016546772）`aac_decode` 四个分片全部崩溃，栈顶同一行：`ics.rs` 的 `count += br.read(8)? as usize - 1`，`0 - 1` 下溢 panic（fuzz 构建开着 overflow check，release 会静默回绕成天文数字去 `skip_bits`）。
@@ -725,6 +733,7 @@
 | v1.16 | 2026-12-17 | 第十编（新增 T87） | ADTS「前导垃圾」无唯一语义：n7.1 上 64 字节垃圾解 45 帧、首帧头清零则拒绝（探测启发式而非解码语义）；四类异常帧里前 3 类以 PCM ≤4.8e-8 复证，第 4 类拆分为两件事并标记待裁定 | 09 C-30 第 8 项重测要求；`tools/aacref/decode_ref` 与 `examples/aacpcm` 同批样本对照 |
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
+| v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
 | v1.21 | 2026-12-17 | 第十编（新增 T93）、第八编之外无改动 | T93：AAC 探测接入的两帧判据与其代价（单帧流/ADIF 不被识别、8 KiB 预算外判据不足），并记「不许放宽成单帧头」 | 09 C-30 第 7 项；5 份真实样本 + 三类负样本实测 |
 | v1.20 | 2026-12-17 | 第十编（T19 补实测反例，新增 T92） | T19：`bits()` 上限 32→33 的实测反例（32-bit 立体声侧声道 33 位），补自建码流回归；T92：WAV `data` 长度越界钳制策略（09 C-36）及与 ffmpeg 的逐字节证据 | 外部独立审查 F1；本仓实测 |
 | v1.19 | 2026-12-17 | 第十编（新增 T91） | T91：挂起预算改为 `max(1 s, 100 ms×样点/1024)`，理由是 flac 逐字节重同步的工作量由输入字节数驱动、按样点等比会把合法扫描判成挂起（三个不同样本在三个分片上 1.07 倍越界，本地 ASan 60–130 ms 跑完）；预算公式收敛到 `fuzz/src/lib.rs` 一处 | 09 C-35 R-01；CI run 50025912374 三个 flac 分片日志 + 项目外探针逐调用计时 |

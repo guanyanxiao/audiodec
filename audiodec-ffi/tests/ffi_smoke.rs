@@ -433,3 +433,53 @@ fn open_aac_adts_memory_and_read() {
     assert_eq!(audio_decoder_close(ctx), OK);
     audio_decoder_free(ctx);
 }
+
+/// MP3 走统一入口：MPEG1 Layer III 44.1 kHz 立体声，Xing 给出总帧数。
+#[test]
+fn open_mp3_memory_and_read() {
+    let bytes: &[u8] = include_bytes!("../../fuzz/seeds/mp3_decode/t.mp3");
+    let ctx = audio_decoder_new();
+    assert_eq!(
+        audio_decoder_open_memory(ctx, bytes.as_ptr(), bytes.len()),
+        OK,
+        "{}",
+        last_error(ctx)
+    );
+
+    let mut rate = 0u32;
+    let (mut ch, mut bits, mut valid, mut sf, mut mask) = (0u8, 0u8, 0u8, 9u8, 1u32);
+    assert_eq!(
+        audio_decoder_get_pcm_format(
+            ctx, &mut rate, &mut ch, &mut bits, &mut valid, &mut sf, &mut mask
+        ),
+        OK
+    );
+    assert_eq!((rate, ch, bits, valid, sf), (44_100, 2, 32, 32, 1));
+
+    // Xing/Info 声明 40 个可播放帧：40 × 1152 = 46080 采样（T35 口径，不含 delay/padding）。
+    let mut total = 0u64;
+    let mut known = 1i32;
+    assert_eq!(
+        audio_decoder_get_total_frames(ctx, &mut total, &mut known),
+        OK
+    );
+    assert_eq!((known, total), (1, 46_080));
+
+    let mut buf = vec![0.0f32; 8192];
+    let mut written = 0usize;
+    assert_eq!(
+        audio_decoder_read_f32(ctx, buf.as_mut_ptr(), buf.len(), &mut written),
+        OK,
+        "{}",
+        last_error(ctx)
+    );
+    assert_eq!(written, buf.len());
+    assert!(buf.iter().any(|s| s.abs() > 1e-3), "不能整段静音");
+
+    let mut pos = 0u64;
+    assert_eq!(audio_decoder_get_position(ctx, &mut pos), OK);
+    assert_eq!(pos, 4096);
+
+    assert_eq!(audio_decoder_close(ctx), OK);
+    audio_decoder_free(ctx);
+}
