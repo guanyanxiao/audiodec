@@ -234,7 +234,8 @@ fn bit_reader_crosses_byte_boundary() {
     let data = [0b1010_1100, 0b0011_0101];
     let mut br = BitReader::new(&data);
     assert_eq!(br.read(3).unwrap(), 0b101);
-    assert_eq!(br.read(7).unwrap(), 0b0110_000);
+    // 跨字节：0 + 1100 + 00
+    assert_eq!(br.read(7).unwrap(), 0b0011_0000);
     assert_eq!(br.read(6).unwrap(), 0b110101);
     assert_eq!(br.bits_read(), 16);
 }
@@ -568,11 +569,13 @@ impl BitWriter {
     fn write(&mut self, value: u32, len: u8) {
         for shift in (0..len).rev() {
             let bit = ((value >> shift) & 1) as u8;
-            if self.bit % 8 == 0 {
+            let offset = self.bit & 7;
+            if offset == 0 {
                 self.bytes.push(0);
             }
-            let last = self.bytes.len() - 1;
-            self.bytes[last] |= bit << (7 - self.bit % 8);
+            if let Some(last) = self.bytes.last_mut() {
+                *last |= bit << (7 - offset);
+            }
             self.bit += 1;
         }
     }

@@ -14,8 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # 与 rust-toolchain.toml 钉同一版本，避免本地与 CI 的 clippy lint 集合不一致
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: fmt
         run: cargo fmt --all --check
@@ -36,8 +38,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.0"
           targets: thumbv7em-none-eabihf
       - run: cargo build -p audiodec-core --target thumbv7em-none-eabihf
 
@@ -47,7 +50,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
       - name: mp3bitexact
         run: cargo run -q -p audiodec --example mp3bitexact -- fuzz/seeds/mp3_decode
 
