@@ -12,17 +12,13 @@ use std::time::Instant;
 use audiodec_core::decoders::aac::adts::AdtsFrames;
 use audiodec_core::decoders::aac::frame::{FrameDecoder, FRAME_SAMPLES};
 use audiodec_core::DecodeError;
+use audiodec_fuzz::{call_budget_us, FLOOR_US};
 use libfuzzer_sys::fuzz_target;
 
 /// 单个输入允许解出的样点上限（按 2 声道 ≈ 4000 帧）。
 const MAX_SAMPLES: u64 = 8_000_000;
 /// 单个输入最多处理的帧数（防止畸形码流把 ADTS 迭代拖成 hang）。
 const MAX_FRAMES: usize = 4096;
-/// 单帧解码耗时预算：1024 采样（44.1k/48k 基准）= 100 ms，其他帧长按样点数等比放大。
-/// 挂起与 panic 同等严重——纯崩溃检测抓不到「进程卡死」，故这里必须计时。
-/// 调整阈值只允许因硬件基准变化，且必须在 05 记原因与前后值。
-const FRAME_BUDGET_US: u128 = 100_000;
-
 fn classified(err: DecodeError) -> bool {
     matches!(
         err,
@@ -56,7 +52,7 @@ fuzz_target!(|data: &[u8]| {
         let started = Instant::now();
         let decoded = dec.decode_block(payload, &mut pcm);
         let elapsed = started.elapsed().as_micros();
-        let budget = FRAME_BUDGET_US * u128::from(hdr.samples()) / 1024;
+        let budget = call_budget_us(hdr.samples() as usize, 1, FLOOR_US);
         assert!(
             elapsed <= budget,
             "decode timeout: {elapsed} us > {budget} us（{} 采样）",

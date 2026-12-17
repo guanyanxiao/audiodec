@@ -6,22 +6,9 @@
 use std::sync::Arc;
 
 use audiodec_core::{probe, BytesSource, DecodeError, Decoder, FlacDecoder};
+use audiodec_fuzz::{call_budget_us, FLAC_FLOOR_US};
 use libfuzzer_sys::fuzz_target;
 use std::time::Instant;
-
-/// 单次读取的耗时预算基准：1024 采样 = 100 ms（44.1k/48k），按本次返回的样点数等比换算，
-/// 不足 1024 按 1024 计（缓冲解码器一次调用可能解一整块，返回值却很小）。
-/// 挂起与 panic 同等严重，纯崩溃检测抓不到「进程卡死」。
-/// 调整阈值只允许因硬件基准变化，且必须在 05 记原因与前后值（当前记录见 05 T89）。
-const FRAME_BUDGET_US: u128 = 100_000;
-
-/// 本次调用按多少采样计预算；`Ok(0)` 与异常按 1024 计。
-fn samples_budget(read: &Result<usize, DecodeError>, nch: usize) -> u128 {
-    match read {
-        Ok(n) if *n >= 1024 => (*n / nch.max(1)) as u128,
-        _ => 1024,
-    }
-}
 
 fn classified(err: DecodeError) -> bool {
     matches!(
@@ -57,7 +44,10 @@ fuzz_target!(|data: &[u8]| {
         let started = Instant::now();
         let read = dec.read_i16(&mut buf16);
         let elapsed = started.elapsed().as_micros();
-        let budget = FRAME_BUDGET_US * samples_budget(&read, nch) / 1024;
+        let budget = match &read {
+            Ok(n) => call_budget_us(*n, nch, FLAC_FLOOR_US),
+            Err(_) => call_budget_us(0, nch, FLAC_FLOOR_US),
+        };
         assert!(
             elapsed <= budget,
             "read timeout: {elapsed} us > {budget} us"
