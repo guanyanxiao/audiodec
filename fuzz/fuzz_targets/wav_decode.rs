@@ -8,6 +8,12 @@ use std::sync::Arc;
 
 use audiodec_core::{probe, BytesSource, DecodeError, Decoder, WavDecoder};
 use libfuzzer_sys::fuzz_target;
+use std::time::Instant;
+
+/// 单次读取的耗时预算：100 ms（1024 采样 @44.1k/48k 基准，单次调用产出不超过一帧，
+/// 故对更长的帧只会更严格）。挂起与 panic 同等严重，纯崩溃检测抓不到「进程卡死」。
+/// 调整阈值只允许因硬件基准变化，且必须在 05 记原因与前后值。
+const FRAME_BUDGET_US: u128 = 100_000;
 
 fn classified(err: DecodeError) -> bool {
     matches!(
@@ -40,7 +46,14 @@ fuzz_target!(|data: &[u8]| {
 
     let mut buf16 = [0i16; 64];
     loop {
-        match dec.read_i16(&mut buf16) {
+        let started = Instant::now();
+        let read = dec.read_i16(&mut buf16);
+        let elapsed = started.elapsed().as_micros();
+        assert!(
+            elapsed <= FRAME_BUDGET_US,
+            "read timeout: {elapsed} us > {FRAME_BUDGET_US} us"
+        );
+        match read {
             Ok(0) => break,
             Ok(_) => {}
             Err(err) => {

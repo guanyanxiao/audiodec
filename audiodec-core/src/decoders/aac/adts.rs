@@ -14,6 +14,16 @@ const HEADER_LEN_CRC: usize = 9;
 pub const SAMPLES_PER_BLOCK: u32 = 1024;
 /// 丢帧后重新找同步字的最大扫描距离（09 C-30 第 6 项第 2 条）。
 pub const MAX_RESYNC: usize = 64 * 1024;
+/// 起点前导垃圾的最大扫描距离（09 C-30 第 6 项第 4 条，2026-12-17 裁定 B）。
+///
+/// 取值理由：ADTS 帧长上限 8192 字节，现实中的损坏前缀多是"丢了前几帧的头"或
+/// 录制工具塞的私有标记，量级在几十字节到几 KB；64 KiB ≈ 8 个最大帧，再大则扫描
+/// 成本上升而收益极低。调大/调小只改这一处。
+pub const LEAD_IN_SCAN: usize = 64 * 1024;
+/// ADTS 头允许的最小整帧长度（裸头 + 0 字节 payload 在规范上也不成立，取头长）。
+const MIN_FRAME_LEN: usize = HEADER_LEN;
+/// ADTS 头允许的最大整帧长度（`frame_length` 为 13 位）。
+const MAX_FRAME_LEN: usize = 1 << 13;
 
 /// 采样率表，索引 0..=12；13/14 保留，15 为 ADTS 禁用（显式频率）。
 const SAMPLE_RATES: [u32; 13] = [
@@ -123,9 +133,34 @@ fn is_sync(buf: &[u8], at: usize) -> bool {
     }
 }
 
+/// 该位置的头是否"首尾自洽"：帧长合法，且按其帧长定位到的下一位置
+/// 要么是合法头，要么正好是流尾（单帧/截断到帧尾的文件）。
+/// 只用来确认"跳过的前导垃圾后面确实是一帧"，不是解码判据。
+fn head_is_self_consistent(buf: &[u8], at: usize, hdr: &AdtsHeader) -> bool {
+    if hdr.frame_len < MIN_FRAME_LEN || hdr.frame_len > MAX_FRAME_LEN {
+        return false;
+    }
+    let Some(next) = at.checked_add(hdr.frame_len) else {
+        return false;
+    };
+    if next == buf.len() {
+        return true;
+    }
+    if !is_sync(buf, next) {
+        return false;
+    }
+    match buf.get(next..).map(parse_header) {
+        Some(Ok(hdr2)) => (MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&hdr2.frame_len),
+        _ => false,
+    }
+}
+
 /// ADTS 帧迭代器：产出 `(帧起点, 头)`。
 ///
-/// 起点必须是合法头（09 C-30 第 6 项第 4 条），否则构造失败；
+/// 构造时先在起点找合法头；起点不是头时，在 [`LEAD_IN_SCAN`] 内扫描首个
+/// **首尾自洽**的头（09 C-30 第 6 项第 4 条，2026-12-17 裁定 B）：帧长 ∈ 头长..=8192，
+/// 且按其帧长定位到的下一位置要么是合法头、要么正好是流尾。跳过的字节数可由
+/// [`AdtsFrames::lead_in_skipped`] 取到，供上层记日志——不许静默跳过。
 /// 之后逐帧推进，帧长越界则丢该帧并按同步字重对齐，剩余不足一帧则结束。
 pub struct AdtsFrames<'a> {
     buf: &'a [u8],
@@ -134,14 +169,50 @@ pub struct AdtsFrames<'a> {
 }
 
 impl<'a> AdtsFrames<'a> {
-    /// 在 `buf` 起点必须能解析出头。
+    /// 起点通常是合法头；不是时在 `LEAD_IN_SCAN` 内跳过前导垃圾。
+    ///
+    /// 返回 `NotAac`：整条流（扫描窗口内）连同步字都没有；返回 `HeaderNotFound`：
+    /// 有同步字但凑不出自洽的头。
     pub fn new(buf: &'a [u8]) -> Result<Self, DecodeError> {
-        parse_header(buf).map_err(|_| DecodeError::Unsupported)?;
+        if parse_header(buf).is_ok() {
+            return Ok(Self {
+                buf,
+                pos: 0,
+                first: true,
+            });
+        }
+        let limit = buf.len().min(LEAD_IN_SCAN);
+        let mut saw_sync = false;
+        let mut start = None;
+        for at in 0..limit {
+            if !is_sync(buf, at) {
+                continue;
+            }
+            saw_sync = true;
+            let Some(rest) = buf.get(at..) else { break };
+            let Ok(hdr) = parse_header(rest) else {
+                continue;
+            };
+            if head_is_self_consistent(buf, at, &hdr) {
+                start = Some(at);
+                break;
+            }
+        }
+        let pos = match start {
+            Some(at) => at,
+            None if saw_sync => return Err(DecodeError::HeaderNotFound),
+            None => return Err(DecodeError::NotAac),
+        };
         Ok(Self {
             buf,
-            pos: 0,
+            pos,
             first: true,
         })
+    }
+
+    /// 起点被跳过的前导字节数（0 表示正常起点）。
+    pub const fn lead_in_skipped(&self) -> usize {
+        self.pos
     }
 
     /// 从 `pos` 起找下一个能解析的头。

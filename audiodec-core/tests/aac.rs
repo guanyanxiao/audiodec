@@ -158,11 +158,66 @@ fn wrong_length_field_drops_one_frame_then_resyncs() {
 }
 
 #[test]
-fn missing_first_sync_is_unsupported() {
-    // 首帧头被删：起点没有同步字，open 阶段必须拒绝，不得先行扫描（C-30 第 6 项第 4 条）。
+fn lead_in_garbage_is_skipped_and_reported() {
+    // 首帧头被删（只剩 payload）：跳过 510 字节前导垃圾，从第 2 帧起解（C-30 第 6 项第 4 条，
+    // 2026-12-17 裁定 B）。跳过量必须可查，不许静默跳过。
+    let frames = AdtsFrames::new(B_NOHDR).expect("前导垃圾应可跳过");
     assert_eq!(
-        AdtsFrames::new(B_NOHDR).err(),
-        Some(DecodeError::Unsupported)
+        frames.lead_in_skipped(),
+        510,
+        "首帧头的 7 字节也要算进跳过量之前"
+    );
+    let mut n = 0usize;
+    let mut sum = 0usize;
+    for (_, hdr) in frames {
+        n += 1;
+        sum += hdr.frame_len;
+    }
+    assert_eq!(n, 44, "首帧丢失后应剩 44 帧");
+    assert_eq!(sum, B_NOHDR.len() - 510);
+}
+
+#[test]
+fn lead_in_zeroed_header_is_accepted_with_two_frame_check() {
+    // 「首帧头 7 字节清零、后面 44 帧完好」：参考 7.1 由 libavformat 探测层拒绝，
+    // 本仓按裁定 B 接受并解 44 帧（差异登记见 05 T87/T88）。
+    let mut broken = S_44K_192K.to_vec();
+    broken[..7].fill(0);
+    let frames = AdtsFrames::new(&broken).expect("清零头应可跳过");
+    assert_eq!(frames.lead_in_skipped(), 517);
+    assert_eq!(frames.count(), 44);
+}
+
+#[test]
+fn lead_in_junk_before_intact_stream_is_skipped() {
+    // 前面塞 64 字节私有标记（参考 7.1 实测同样解出全部 45 帧）。
+    let mut junk = vec![0x5A; 64];
+    junk.extend_from_slice(S_44K_192K);
+    let mut frames = AdtsFrames::new(&junk).expect("前导标记应可跳过");
+    assert_eq!(frames.lead_in_skipped(), 64);
+    let (at, _) = frames.next().expect("第一帧");
+    assert_eq!(at, 64, "帧起点必须落在跳过量之后");
+    assert_eq!(frames.count() + 1, 45);
+}
+
+#[test]
+fn garbage_without_sync_is_not_aac() {
+    // 整条流没有任何同步字：这是「不是 AAC」，不是「窗口不够」（错误类型必须可区分）。
+    let junk = vec![0x5Au8; 4096];
+    assert_eq!(AdtsFrames::new(&junk).err(), Some(DecodeError::NotAac));
+    assert_eq!(AdtsFrames::new(&[]).err(), Some(DecodeError::NotAac));
+}
+
+#[test]
+fn sync_without_self_consistent_head_is_header_not_found() {
+    // 有同步字、但按其帧长跳不到下一帧头也不在流尾：判「窗口内没找到合法头」，
+    // 这是可恢复错误，上层可提示用户文件可能损坏。
+    let mut buf = vec![0u8; 32];
+    buf.extend_from_slice(&S_44K_192K[..517]); // 完整首帧，但被前置垃圾顶到 32 之后
+    buf.truncate(32 + 200); // 首帧被截断，跳不到第二帧头
+    assert_eq!(
+        AdtsFrames::new(&buf).err(),
+        Some(DecodeError::HeaderNotFound)
     );
 }
 
@@ -207,7 +262,7 @@ use audiodec_core::decoders::aac::ics::{
 };
 use audiodec_core::decoders::aac::imdct::imdct;
 use audiodec_core::decoders::aac::pns::{substitute, PnsState};
-use audiodec_core::decoders::aac::scf::parse_scalefactors;
+use audiodec_core::decoders::aac::scf::{parse_scalefactors, ScaleFactors};
 use audiodec_core::decoders::aac::scf::{INTENSITY_HCB, INTENSITY_HCB2, NOISE_HCB};
 use audiodec_core::decoders::aac::sfb;
 use audiodec_core::decoders::aac::stereo::{apply_intensity, apply_ms};
@@ -472,6 +527,29 @@ fn real_frames_have_valid_sections() {
         }
         assert!(bands_total > 0, "{name} 应至少解出一个带");
     }
+}
+
+#[test]
+fn reserved_codebook_12_is_rejected_not_silently_skipped() {
+    // 09 C-34：规范里 12 是保留码本，出现即码流错；不许像强度立体声那样"当空带写 0"。
+    let ics = IcsInfo {
+        window_sequence: WindowSequence::OnlyLong,
+        window_shape: false,
+        max_sfb: 1,
+        scale_factor_grouping: 0,
+    };
+    let mut cb: BandCodebooks = [[0u8; sfb::MAX_SFB_LONG]; MAX_GROUPS];
+    cb[0][0] = 12;
+    let scf = ScaleFactors {
+        sfo: [[0i16; sfb::MAX_SFB_LONG]; MAX_GROUPS],
+    };
+    let bytes = [0u8; 16];
+    let mut br = BitReader::new(&bytes);
+    assert_eq!(
+        audiodec_core::decoders::aac::spec::decode_spectrum(&mut br, &ics, &cb, &scf, 4, None)
+            .err(),
+        Some(DecodeError::InvalidData)
+    );
 }
 
 #[test]

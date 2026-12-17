@@ -94,9 +94,14 @@ impl FrameDecoder {
                 samples: 0,
             });
         };
+        // 元素类型必须穷尽（09 C-34）：CCE（声道耦合）未实现，显式拒绝而非按单声道硬解。
         let count = match head.id {
             ElementId::Cpe => 2,
-            _ => 1,
+            ElementId::Sce | ElementId::Lfe => 1,
+            ElementId::Cce => return Err(DecodeError::Unsupported),
+            ElementId::Dse | ElementId::Pce | ElementId::Fil | ElementId::End => {
+                return Err(DecodeError::InvalidData)
+            }
         };
         match self.channels {
             Some(c) if c != count => return Err(DecodeError::InvalidData),

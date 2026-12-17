@@ -350,7 +350,8 @@ pub fn parse_element(
         4 => ElementId::Dse,
         5 => ElementId::Pce,
         6 => ElementId::Fil,
-        _ => ElementId::End,
+        7 => ElementId::End,
+        _ => return Err(DecodeError::InvalidData),
     };
     let mut head = ElementHead {
         id,

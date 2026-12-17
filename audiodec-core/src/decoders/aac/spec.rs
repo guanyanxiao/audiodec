@@ -10,7 +10,7 @@
 use super::bits::BitReader;
 use super::huffman::decode_spectral;
 use super::ics::{BandCodebooks, IcsInfo};
-use super::scf::{ScaleFactors, INTENSITY_HCB2, NOISE_HCB, ZERO_HCB};
+use super::scf::{ScaleFactors, INTENSITY_HCB, INTENSITY_HCB2, NOISE_HCB, ZERO_HCB};
 use super::sfb;
 use crate::error::DecodeError;
 
@@ -50,8 +50,13 @@ pub fn decode_spectrum(
                 .get(g)
                 .and_then(|row| row.get(sfb))
                 .ok_or(DecodeError::InvalidData)?;
-            if codebook == ZERO_HCB || codebook == NOISE_HCB || codebook >= INTENSITY_HCB2 {
-                continue;
+            // 码本必须穷尽列举（09 C-34）：0/13/14/15 不读频谱数据，1..=11 读，
+            // 12 是规范保留值，出现即码流错——不许静默当空带。
+            match codebook {
+                ZERO_HCB | NOISE_HCB | INTENSITY_HCB2 | INTENSITY_HCB => continue,
+                12 => return Err(DecodeError::InvalidData),
+                1..=11 => {}
+                _ => return Err(DecodeError::InvalidData),
             }
             let start = usize::from(*offsets.get(sfb).ok_or(DecodeError::InvalidData)?);
             let end = usize::from(*offsets.get(sfb + 1).ok_or(DecodeError::InvalidData)?);

@@ -83,13 +83,15 @@ pub fn parse_scalefactors(
                     position += i32::from(decode_sf_symbol(br)?) - DIFF_ZERO;
                     position.clamp(INTENSITY_CLAMP.0, INTENSITY_CLAMP.1) as i16 - 100
                 }
-                _ => {
+                // 1..=11 是普通码本；12 为规范保留值，出现即码流错（09 C-34）。
+                1..=11 => {
                     gain += i32::from(decode_sf_symbol(br)?) - DIFF_ZERO;
                     if !(0..=SCALEFACTOR_MAX).contains(&gain) {
                         return Err(DecodeError::InvalidData);
                     }
                     (gain - 100) as i16
                 }
+                _ => return Err(DecodeError::InvalidData),
             };
         }
     }

@@ -48,6 +48,11 @@ pub enum DecodeError {
     LimitExceeded,
     /// 未 open。
     NotOpen,
+    /// 整条流找不到任何 ADTS 同步字（不是 AAC 文件）。
+    NotAac,
+    /// ADTS 扫描窗口内找不到合法头（可能是 AAC，但前导垃圾超出 `LEAD_IN_SCAN`
+    /// 或码流损坏）；与本枚举其余变体不同，这一条对用户是可恢复的。
+    HeaderNotFound,
     /// 内部错误或已 poisoned。
     Internal,
 }
@@ -69,6 +74,8 @@ impl DecodeError {
             Self::OutOfMemory => "out_of_memory",
             Self::LimitExceeded => "limit_exceeded",
             Self::NotOpen => "not_open",
+            Self::NotAac => "not_aac",
+            Self::HeaderNotFound => "header_not_found",
             Self::Internal => "internal",
         }
     }

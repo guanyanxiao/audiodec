@@ -7,6 +7,8 @@
 //! 注意：AAC 尚未接入统一入口（`open()` 仍返回 `Unsupported`），故本目标直接压
 //! ADTS 切帧 + 整帧解码这条内核链路。
 
+use std::time::Instant;
+
 use audiodec_core::decoders::aac::adts::AdtsFrames;
 use audiodec_core::decoders::aac::frame::{FrameDecoder, FRAME_SAMPLES};
 use audiodec_core::DecodeError;
@@ -16,6 +18,10 @@ use libfuzzer_sys::fuzz_target;
 const MAX_SAMPLES: u64 = 8_000_000;
 /// 单个输入最多处理的帧数（防止畸形码流把 ADTS 迭代拖成 hang）。
 const MAX_FRAMES: usize = 4096;
+/// 单帧解码耗时预算：1024 采样（44.1k/48k 基准）= 100 ms，其他帧长按样点数等比放大。
+/// 挂起与 panic 同等严重——纯崩溃检测抓不到「进程卡死」，故这里必须计时。
+/// 调整阈值只允许因硬件基准变化，且必须在 05 记原因与前后值。
+const FRAME_BUDGET_US: u128 = 100_000;
 
 fn classified(err: DecodeError) -> bool {
     matches!(
@@ -25,6 +31,8 @@ fn classified(err: DecodeError) -> bool {
             | DecodeError::InvalidArg
             | DecodeError::LimitExceeded
             | DecodeError::NotOpen
+            | DecodeError::NotAac
+            | DecodeError::HeaderNotFound
     )
 }
 
@@ -45,7 +53,16 @@ fuzz_target!(|data: &[u8]| {
             break;
         };
         let dec = decoder.get_or_insert_with(|| FrameDecoder::new(hdr.sampling_index));
-        match dec.decode_block(payload, &mut pcm) {
+        let started = Instant::now();
+        let decoded = dec.decode_block(payload, &mut pcm);
+        let elapsed = started.elapsed().as_micros();
+        let budget = FRAME_BUDGET_US * u128::from(hdr.samples()) / 1024;
+        assert!(
+            elapsed <= budget,
+            "decode timeout: {elapsed} us > {budget} us（{} 采样）",
+            hdr.samples()
+        );
+        match decoded {
             Ok(info) => {
                 total += (info.channels * info.samples) as u64;
                 assert!(

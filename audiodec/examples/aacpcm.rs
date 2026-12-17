@@ -18,10 +18,22 @@ fn main() {
         .unwrap_or(usize::MAX);
 
     let buf = std::fs::read(&input).expect("读入文件");
+    let adts = match AdtsFrames::new(&buf) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("ADTS 切帧失败：{err:?}");
+            std::process::exit(3);
+        }
+    };
+    let skipped = adts.lead_in_skipped();
+    if skipped > 0 {
+        // 不许静默跳过：跳过多少必须留痕（09 C-30 第 10 项条件 3）。
+        eprintln!("前导跳过 {skipped} 字节");
+    }
     let mut bytes = Vec::new();
     let mut frames = 0usize;
     let mut decoder = None;
-    for (at, hdr) in AdtsFrames::new(&buf).expect("ADTS 切帧") {
+    for (at, hdr) in adts {
         let start = at + hdr.header_len();
         let payload = &buf[start..start + hdr.payload_len()];
         let dec = decoder.get_or_insert_with(|| FrameDecoder::new(hdr.sampling_index));

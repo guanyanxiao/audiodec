@@ -74,6 +74,10 @@ pub fn map_decode(err: DecodeError) -> (i32, &'static str) {
         DecodeError::OutOfMemory => (OUT_OF_MEMORY, reason::OUT_OF_MEMORY),
         DecodeError::LimitExceeded => (LIMIT_EXCEEDED, reason::LIMIT_EXCEEDED),
         DecodeError::NotOpen => (NOT_OPEN, reason::NOT_OPEN),
+        // AAC 侧的可区分拒绝（09 C-30 第 6 项第 4 条）：不新增 ABI 错误码，
+        // 「不是 AAC」沿用 unsupported，「有同步字但凑不出头」沿用 invalid_data。
+        DecodeError::NotAac => (UNSUPPORTED, reason::FORMAT_NOT_IMPLEMENTED),
+        DecodeError::HeaderNotFound => (INVALID_DATA, reason::INVALID_DATA),
         DecodeError::Internal => (INTERNAL, reason::INTERNAL),
     }
 }
