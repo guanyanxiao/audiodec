@@ -3,6 +3,7 @@
 use crate::error::DecodeError;
 
 /// 位读取器：按 ISO/IEC 14496-3 的位顺序自左向右读取。
+#[derive(Debug, Clone)]
 pub struct BitReader<'a> {
     buf: &'a [u8],
     bit: usize,

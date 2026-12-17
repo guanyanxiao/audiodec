@@ -200,12 +200,15 @@ fn rejects_bad_sync_layer_and_sampling_index() {
 use audiodec_core::decoders::aac::adts::AdtsFrames as Frames;
 use audiodec_core::decoders::aac::bits::BitReader;
 use audiodec_core::decoders::aac::huffman::{decode_sf_symbol, decode_spectral, sf_codeword};
-use audiodec_core::decoders::aac::ics::{parse_head, ElementId};
+use audiodec_core::decoders::aac::ics::{parse_block, parse_head, ElementHead, ElementId};
 use audiodec_core::decoders::aac::ics::{
     parse_section_data, BandCodebooks, IcsInfo, WindowSequence, MAX_GROUPS,
 };
+use audiodec_core::decoders::aac::pns::{substitute, PnsState};
 use audiodec_core::decoders::aac::scf::parse_scalefactors;
+use audiodec_core::decoders::aac::scf::NOISE_HCB;
 use audiodec_core::decoders::aac::sfb;
+use audiodec_core::decoders::aac::stereo::apply_ms;
 
 #[test]
 fn bit_reader_is_msb_first() {
@@ -550,6 +553,153 @@ fn real_frames_scalefactors_in_range() {
         }
         assert!(bands > 0, "{name} 应至少解出一个带");
     }
+}
+
+fn real_samples() -> [(&'static str, &'static [u8]); 5] {
+    [
+        ("44.1k/2ch/192k", S_44K_192K),
+        ("44.1k/2ch/128k", S_44K_128K),
+        ("48k/2ch/256k", S_48K_256K),
+        ("22.05k/1ch/64k", S_22K_64K),
+        ("16k/1ch/32k", S_16K_32K),
+    ]
+}
+
+fn all_elements(buf: &[u8]) -> Vec<(ElementHead, u8)> {
+    let mut out = Vec::new();
+    for (at, hdr) in Frames::new(buf).expect("起点合法") {
+        let payload = &buf[at + hdr.header_len()..at + hdr.frame_len];
+        // 整块必须能解到 END：任何元素少读一位都会在这里暴露（05 T72）
+        for el in parse_block(payload, hdr.sampling_index).expect("整块可解") {
+            out.push((el, hdr.sampling_index));
+        }
+    }
+    out
+}
+
+#[test]
+fn real_frames_pns_band_energy_matches_gain() {
+    // 噪声带按定义要"整带能量 = 增益²"（05 T69 同一条增益口径）；
+    // 只验证这条不变量，噪声样值本身不跨实现对拍。
+    let mut checked = 0usize;
+    for (name, buf) in real_samples() {
+        for (el, si) in all_elements(buf) {
+            let Some(ics) = el.ics else { continue };
+            let Some(cb) = el.sections.as_ref() else {
+                continue;
+            };
+            let Some(scf) = el.scf.as_ref() else { continue };
+            let mut spec = el.spec.expect("谱线");
+            substitute(&mut spec, &ics, cb, scf, si, &mut PnsState::new()).expect("PNS");
+            let short = ics.is_short();
+            let offsets = sfb::offsets(si, short).expect("swb 表");
+            let (group_lengths, groups) = ics.group_lengths();
+            let band_base = if short { 128 } else { 1024 };
+            let mut window = 0usize;
+            for (g, &windows) in group_lengths.iter().enumerate().take(groups) {
+                for sfb_idx in 0..usize::from(ics.max_sfb) {
+                    if cb[g][sfb_idx] != NOISE_HCB {
+                        continue;
+                    }
+                    let start = usize::from(offsets[sfb_idx]);
+                    let end = usize::from(offsets[sfb_idx + 1]);
+                    assert!(end <= band_base);
+                    let gain = 2f32.powf(f32::from(scf.sfo[g][sfb_idx]) / 4.0);
+                    for w in 0..windows {
+                        let base = if short { (window + w) * 128 } else { 0 };
+                        let band = &spec[base + start..base + end];
+                        let energy: f32 = band.iter().map(|v| v * v).sum();
+                        let want = gain * gain;
+                        let rel = (energy - want).abs() / want.max(f32::MIN_POSITIVE);
+                        assert!(rel < 2e-5, "{name} 噪声带能量 {energy} 与增益² {want} 不符");
+                        checked += 1;
+                    }
+                }
+                window += windows;
+            }
+        }
+    }
+    assert!(checked > 0, "样本里应至少出现一个噪声带");
+}
+
+#[test]
+fn real_frames_ms_transform_is_self_consistent() {
+    let mut masked = 0usize;
+    for (name, buf) in real_samples() {
+        for (el, si) in all_elements(buf) {
+            let Some(ics) = el.ics else { continue };
+            let Some(right_ch) = el.second.as_ref() else {
+                continue;
+            };
+            let (Some(cb0), Some(cb1)) = (el.sections.as_ref(), Some(&right_ch.sections)) else {
+                continue;
+            };
+            let (Some(_), Some(_)) = (el.scf.as_ref(), Some(&right_ch.scf)) else {
+                continue;
+            };
+            let left = el.spec.expect("ch0 谱线");
+            let right = right_ch.spec;
+            let mut out_l = left;
+            let mut out_r = right;
+            apply_ms(
+                &mut out_l,
+                &mut out_r,
+                &ics,
+                cb0,
+                cb1,
+                el.ms_mask_present,
+                el.ms_used,
+                si,
+            )
+            .expect("MS");
+            let offsets = sfb::offsets(si, ics.is_short()).expect("swb 表");
+            let (group_lengths, groups) = ics.group_lengths();
+            let band_base = if ics.is_short() { 128 } else { 1024 };
+            let max_sfb = usize::from(ics.max_sfb);
+            let mut window = 0usize;
+            for (g, &windows) in group_lengths.iter().enumerate().take(groups) {
+                for sfb_idx in 0..max_sfb {
+                    let bit = g * max_sfb + sfb_idx;
+                    let on = match el.ms_mask_present {
+                        0 => false,
+                        1 => el.ms_used & (1u128 << bit) != 0,
+                        _ => true,
+                    } && cb0[g][sfb_idx] < NOISE_HCB
+                        && cb1[g][sfb_idx] < NOISE_HCB;
+                    let start = usize::from(offsets[sfb_idx]);
+                    let end = usize::from(offsets[sfb_idx + 1]);
+                    assert!(end <= band_base);
+                    for w in 0..windows {
+                        let base = if ics.is_short() {
+                            (window + w) * 128
+                        } else {
+                            0
+                        };
+                        for i in start..end {
+                            let l = left[base + i];
+                            let r = right[base + i];
+                            let (want_l, want_r) = if on { (l + r, l - r) } else { (l, r) };
+                            assert_eq!(
+                                out_l[base + i].to_bits(),
+                                want_l.to_bits(),
+                                "{name} ch0 系数 {i} 与 M/S 期望不符"
+                            );
+                            assert_eq!(
+                                out_r[base + i].to_bits(),
+                                want_r.to_bits(),
+                                "{name} ch1 系数 {i} 与 M/S 期望不符"
+                            );
+                            if on {
+                                masked += 1;
+                            }
+                        }
+                    }
+                }
+                window += windows;
+            }
+        }
+    }
+    assert!(masked > 0, "样本里应至少出现一个 M/S 带");
 }
 
 /// 测试用位写入器（MSB 先出），只服务于码字回环与构造用例。

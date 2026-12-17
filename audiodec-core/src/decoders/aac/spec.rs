@@ -3,7 +3,7 @@
 //! 口径（09 C-32，取严格侧）：
 //! - escape 只出现在码本 11（值为 16）；展开方式是"数前导 1 的个数"再读同位数，
 //!   规范把整段 escape 序列限制在 22 位内，超限判错（05 T40）。
-//! - 码本 7–11 的符号位在符号之后单独读，每个非零分量 1 位，先高后低。
+//! - 码本 3/4/7–11 的符号位在符号之后单独读，每个非零分量 1 位，先高后低。
 //! - 码本 9/10 的 12 是合法幅度，不是 escape（本仓自踩，05 T63）。
 //! - 短窗的窗组**不等长**，组长度必须由 `scale_factor_grouping` 逐位还原（05 T65）。
 
@@ -54,12 +54,13 @@ pub fn decode_spectrum(
             if end > band_base {
                 return Err(DecodeError::InvalidData);
             }
+            // 比例因子已按 `factor - 100` 存储，反量化增益就是 2^(sfo/4)，不再 +100
             let gain = i32::from(
                 *scf.sfo
                     .get(g)
                     .and_then(|row| row.get(sfb))
                     .ok_or(DecodeError::InvalidData)?,
-            ) + 100;
+            );
             let scale = pow2_quarter(gain);
             for w in 0..windows {
                 let base = if short { (window + w) * SHORT_LEN } else { 0 };
@@ -82,7 +83,8 @@ fn decode_band(
     scale: f32,
 ) -> Result<(), DecodeError> {
     let dim: usize = if codebook <= 4 { 4 } else { 2 };
-    let signed_in_table = codebook <= 6;
+    // 码本 1/2、5/6 的符号在码表内；3/4（四元组）与 7–11（二元组）另读符号位
+    let signed_in_table = matches!(codebook, 1 | 2 | 5 | 6);
     let mut pos = 0usize;
     while pos + dim <= dst.len() {
         let mut values = [0i16; 4];
@@ -95,7 +97,8 @@ fn decode_band(
             }
         }
         for (i, v) in values.iter().enumerate().take(dim) {
-            let magnitude = if escape && *v == 16 {
+            // 符号位可能已把 `v` 取负，escape 判定必须按绝对值（只有码本 11 的 16）
+            let magnitude = if escape && v.unsigned_abs() == 16 {
                 read_escape(br)?
             } else {
                 i32::from(*v).unsigned_abs()
@@ -139,7 +142,7 @@ fn read_escape(br: &mut BitReader<'_>) -> Result<u32, DecodeError> {
 ///
 /// 与参考实现的 `powf` 可能差最后一位，属于"bit-exact 待对齐"的已知差异点
 /// （05 T64），不在语法层消化。
-fn pow2_quarter(k: i32) -> f32 {
+pub(crate) fn pow2_quarter(k: i32) -> f32 {
     const FRAC: [f32; 4] = [1.0, 1.189_207_1, core::f32::consts::SQRT_2, 1.681_792_9];
     let quotient = k.div_euclid(4);
     let remainder = k.rem_euclid(4) as usize;

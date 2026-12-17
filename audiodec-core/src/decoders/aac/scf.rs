@@ -35,7 +35,7 @@ pub const INTENSITY_HCB2: u8 = 14;
 /// 码本 14/15：强度立体声带。
 pub const INTENSITY_HCB: u8 = 15;
 
-/// 每带比例因子，语义同参考实现的 `sfo`：实际增益 = 值 + 100。
+/// 每带比例因子，语义同参考实现的 `sfo`（已减 100）：反量化增益 = 2^(值/4)。
 #[derive(Clone, Copy)]
 pub struct ScaleFactors {
     /// 前 `window_groups` 组、每组前 `max_sfb` 项有效。

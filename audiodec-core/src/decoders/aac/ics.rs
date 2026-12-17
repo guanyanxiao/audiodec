@@ -5,6 +5,8 @@
 
 use crate::error::DecodeError;
 
+use alloc::vec::Vec;
+
 use super::bits::BitReader;
 use super::sfb::{MAX_SFB_LONG, MAX_SFB_SHORT};
 
@@ -203,6 +205,24 @@ pub enum ElementId {
     End,
 }
 
+/// CPE 里第二个声道的解码结果（M/S 合并需要两侧的谱线与码本）。
+pub struct Channel {
+    /// `global_gain`。
+    pub global_gain: u8,
+    /// 该声道的 `ics_info`（`common_window` 时与首声道相同）。
+    pub ics: IcsInfo,
+    /// `section_data()` 结果。
+    pub sections: BandCodebooks,
+    /// 该声道的比例因子。
+    pub scf: super::scf::ScaleFactors,
+    /// 该声道的脉冲补正（通常为 `None`）。
+    pub pulse: Option<super::pulse::Pulse>,
+    /// 该声道的 TNS 参数。
+    pub tns: super::tns::TnsInfo,
+    /// 该声道的反量化谱线（尚未做 PNS / M/S）。
+    pub spec: [f32; super::spec::SPECTRUM_LEN],
+}
+
 /// `raw_data_block` 开头第一个元素在 `section_data()` 之后能取到的字段。
 pub struct ElementHead {
     /// 元素类型。
@@ -225,13 +245,98 @@ pub struct ElementHead {
     pub scf: Option<super::scf::ScaleFactors>,
     /// 首个声道的反量化谱线。
     pub spec: Option<[f32; super::spec::SPECTRUM_LEN]>,
+    /// 首个声道的脉冲补正。
+    pub pulse: Option<super::pulse::Pulse>,
+    /// 首个声道的 TNS 参数。
+    pub tns: Option<super::tns::TnsInfo>,
+    /// CPE 的第二个声道（SCE/LFE 时为 `None`）。
+    pub second: Option<Channel>,
+    /// DSE 的 `data_byte_align_flag`。
+    pub byte_align: bool,
+    /// FIL / DSE 跳过的字节数（其余元素为 0）。
+    pub fill_bytes: u32,
 }
 
-/// 解 `raw_data_block` 开头的第一个元素，直到 `ics_info()` 为止。
+/// 跳过 `bits` 位（按字节读，避免为"跳过"再开一条位路径）。
+fn skip_bits(br: &mut BitReader<'_>, bits: usize) -> Result<(), DecodeError> {
+    for _ in 0..bits / 8 {
+        br.read(8)?;
+    }
+    for _ in 0..bits % 8 {
+        br.read(1)?;
+    }
+    Ok(())
+}
+
+/// 对齐到字节边界（`data_byte_align_flag` 为 1 时）。
+fn skip_to_byte(br: &mut BitReader<'_>) -> Result<(), DecodeError> {
+    let rem = br.bits_read() % 8;
+    if rem != 0 {
+        skip_bits(br, 8 - rem)?;
+    }
+    Ok(())
+}
+
+/// 一个声道解完的五个结果：码本、比例因子、脉冲、TNS、谱线。
+type ChannelPayload = (
+    BandCodebooks,
+    super::scf::ScaleFactors,
+    Option<super::pulse::Pulse>,
+    super::tns::TnsInfo,
+    [f32; super::spec::SPECTRUM_LEN],
+);
+
+/// 解一个声道的负载：`section_data` → 比例因子 → 脉冲 → TNS → 频谱。
 ///
-/// CCE / DSE / PCE 需要更多语法才能走到 `ics_info`，当前返回 `Unsupported`。
+/// 顺序是规范定义的：`pulse_data()` 与 `tns_data()` 夹在比例因子和谱线之间，
+/// 少读或错序都会让 `spectral_data` 从错位处开始（05 T73）。
+fn channel_payload(
+    br: &mut BitReader<'_>,
+    ics: &IcsInfo,
+    sampling_index: u8,
+    gain: u8,
+) -> Result<ChannelPayload, DecodeError> {
+    let sections = sections_for(br, ics, sampling_index)?;
+    let scf = super::scf::parse_scalefactors(br, ics, &sections, gain)?;
+    let pulse = super::pulse::parse(br)?;
+    let tns = super::tns::parse(br, ics)?;
+    // gain_control_data 的 present 位必须读掉；SSR 才可能为 1，LC 下出现即判不支持（05 T76）
+    if br.read(1)? != 0 {
+        return Err(DecodeError::Unsupported);
+    }
+    let spec = super::spec::decode_spectrum(br, ics, &sections, &scf, sampling_index)?;
+    Ok((sections, scf, pulse, tns, spec))
+}
+
+/// 解 `raw_data_block` 开头的第一个元素。
+///
+/// 一个 `raw_data_block` 可以含多个元素（05 T77：只听第一个会漏掉同一帧后面的声道对，
+/// 也会把 `FIL` 当成"整帧没有音频"），需要逐个元素时用 [`parse_block`]。
 pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, DecodeError> {
+    parse_element(&mut BitReader::new(payload), sampling_index)
+}
+
+/// 逐元素解完一个 `raw_data_block`（`FIL`/`DSE` 只记长度，不产出谱线）。
+pub fn parse_block(payload: &[u8], sampling_index: u8) -> Result<Vec<ElementHead>, DecodeError> {
     let mut br = BitReader::new(payload);
+    let mut out = Vec::new();
+    loop {
+        let head = parse_element(&mut br, sampling_index)?;
+        let end = head.id == ElementId::End;
+        out.push(head);
+        if end {
+            return Ok(out);
+        }
+    }
+}
+
+/// 解一个元素。
+///
+/// CCE / PCE 需要更多语法，当前返回 `Unsupported`。
+pub fn parse_element(
+    br: &mut BitReader<'_>,
+    sampling_index: u8,
+) -> Result<ElementHead, DecodeError> {
     let id = match br.read(3)? {
         0 => ElementId::Sce,
         1 => ElementId::Cpe,
@@ -253,22 +358,23 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
         sections: None,
         scf: None,
         spec: None,
+        pulse: None,
+        tns: None,
+        second: None,
+        byte_align: false,
+        fill_bytes: 0,
     };
     match id {
         ElementId::Sce | ElementId::Lfe => {
             head.instance_tag = br.read(4)? as u8;
             let gain = br.read(8)? as u8;
-            let ics = IcsInfo::parse(&mut br)?;
+            let ics = IcsInfo::parse(br)?;
             head.global_gain = Some(gain);
-            let sections = sections_for(&mut br, &ics, sampling_index)?;
-            let scf = super::scf::parse_scalefactors(&mut br, &ics, &sections, gain)?;
-            head.spec = Some(super::spec::decode_spectrum(
-                &mut br,
-                &ics,
-                &sections,
-                &scf,
-                sampling_index,
-            )?);
+            let (sections, scf, pulse, tns, spec) =
+                channel_payload(br, &ics, sampling_index, gain)?;
+            head.spec = Some(spec);
+            head.pulse = pulse;
+            head.tns = Some(tns);
             head.scf = Some(scf);
             head.sections = Some(sections);
             head.ics = Some(ics);
@@ -277,7 +383,7 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
             head.instance_tag = br.read(4)? as u8;
             head.common_window = br.read(1)? != 0;
             if head.common_window {
-                let ics = IcsInfo::parse(&mut br)?;
+                let ics = IcsInfo::parse(br)?;
                 head.ms_mask_present = br.read(2)? as u8;
                 if head.ms_mask_present == 3 {
                     // 05 T45：3 是 scalable AAC 的保留值，不是"全带 M/S"
@@ -294,38 +400,78 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
                 }
                 let gain = br.read(8)? as u8;
                 head.global_gain = Some(gain);
-                let sections = sections_for(&mut br, &ics, sampling_index)?;
-                let scf = super::scf::parse_scalefactors(&mut br, &ics, &sections, gain)?;
-                head.spec = Some(super::spec::decode_spectrum(
-                    &mut br,
-                    &ics,
-                    &sections,
-                    &scf,
-                    sampling_index,
-                )?);
+                let (sections, scf, pulse, tns, spec) =
+                    channel_payload(br, &ics, sampling_index, gain)?;
+                head.spec = Some(spec);
+                head.pulse = pulse;
+                head.tns = Some(tns);
                 head.scf = Some(scf);
                 head.sections = Some(sections);
                 head.ics = Some(ics);
+                let gain2 = br.read(8)? as u8;
+                let (sections2, scf2, pulse2, tns2, spec2) =
+                    channel_payload(br, &ics, sampling_index, gain2)?;
+                head.second = Some(Channel {
+                    global_gain: gain2,
+                    ics,
+                    sections: sections2,
+                    scf: scf2,
+                    pulse: pulse2,
+                    tns: tns2,
+                    spec: spec2,
+                });
             } else {
                 let gain = br.read(8)? as u8;
-                let ics = IcsInfo::parse(&mut br)?;
+                let ics = IcsInfo::parse(br)?;
                 head.global_gain = Some(gain);
-                let sections = sections_for(&mut br, &ics, sampling_index)?;
-                let scf = super::scf::parse_scalefactors(&mut br, &ics, &sections, gain)?;
-                head.spec = Some(super::spec::decode_spectrum(
-                    &mut br,
-                    &ics,
-                    &sections,
-                    &scf,
-                    sampling_index,
-                )?);
+                let (sections, scf, pulse, tns, spec) =
+                    channel_payload(br, &ics, sampling_index, gain)?;
+                head.spec = Some(spec);
+                head.pulse = pulse;
+                head.tns = Some(tns);
                 head.scf = Some(scf);
                 head.sections = Some(sections);
                 head.ics = Some(ics);
+                let gain2 = br.read(8)? as u8;
+                let ics2 = IcsInfo::parse(br)?;
+                let (sections2, scf2, pulse2, tns2, spec2) =
+                    channel_payload(br, &ics2, sampling_index, gain2)?;
+                head.second = Some(Channel {
+                    global_gain: gain2,
+                    ics: ics2,
+                    sections: sections2,
+                    scf: scf2,
+                    pulse: pulse2,
+                    tns: tns2,
+                    spec: spec2,
+                });
             }
         }
-        ElementId::Cce | ElementId::Dse | ElementId::Pce => return Err(DecodeError::Unsupported),
-        ElementId::Fil | ElementId::End => {}
+        ElementId::Dse => {
+            // data_stream_element：tag 4 位、对齐标志 1 位、长度 8 位（255 时再加 8 位）
+            head.instance_tag = br.read(4)? as u8;
+            head.byte_align = br.read(1)? != 0;
+            let mut count = br.read(8)? as usize;
+            if count == 255 {
+                count += br.read(8)? as usize - 1;
+            }
+            head.fill_bytes = count as u32;
+            if head.byte_align {
+                skip_to_byte(br)?;
+            }
+            skip_bits(br, count * 8)?;
+        }
+        ElementId::Cce | ElementId::Pce => return Err(DecodeError::Unsupported),
+        ElementId::Fil => {
+            // fill_element：4 位计数，15 表示再接 8 位扩展计数
+            let mut count = br.read(4)? as usize;
+            if count == 15 {
+                count += br.read(8)? as usize - 1;
+            }
+            head.fill_bytes = count as u32;
+            skip_bits(br, count * 8)?;
+        }
+        ElementId::End => {}
     }
     Ok(head)
 }
