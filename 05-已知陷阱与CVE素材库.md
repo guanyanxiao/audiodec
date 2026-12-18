@@ -776,6 +776,7 @@
   3. `read_f32` 把 `skip_out`（单位是**每声道样点**）按**元素**递减，立体声丢掉 1128.5 帧；padding 截断用 `position_frames` 算边界，而该字段只在一次调用结束时推进，同一次调用内多次迭代共用同一位置。
 - 处置（已完成，09 C-41）：解析按"扩展区首字节非 0"识别并取 `21..23`、`+529/−529`；`skip_out` 按帧递减、落元素游标乘声道数；截断边界改用"历史 position + 本次已交付"。
 - 回归：`xing_with_lame_delay_and_padding`（偏移与 529 补偿）、`lavc_extension_is_recognised`（`Lavc` 必须识别）、`total_frames_matches_delivered_frames`、`tools/mp3ref/run_gapless.sh` 双口径。
+- 残余边界（不随本条关闭，写进 v1.0.0 已知限制）：①不可 seek 的流（`StreamSource`）不解析首帧索引与 tag，索引帧按静音输出、delay/padding 不裁、`get_total_frames()` 为 `None`（与"无索引流长度未知"同源，`decoder_forward_only_on_stream_source` 已断言）；②VBRI 索引帧未纳入 `index_skip`（语料无 VBRI 样本，该路径未经外部对拍）。
 - 必守：**只要一段代码从未被任何样本执行过，它就不算"已实现"**。审核 gapless/裁剪/补偿这类开关分支时，必须先找一个能把它打开的真实样本，否则一律按未实现计（本条三个错全部因此长期隐身）。
 
 ### T98 AAC 热路径每帧分配：解析级 `Vec` 重建 + 元素槽懒增长 `[V]`
@@ -819,6 +820,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.33 | 2026-12-18 | T103（补残余边界、State 定稿） | T103 处置已完成，补记两条残余边界：不可 seek 流不解析索引/tag（索引帧按静音输出、长度 `None`）、VBRI 索引帧未纳入 `index_skip`（无样本、未对拍）；两者不影响六样本与 ffmpeg/minimp3 高层逐字节一致 | 09 C-41 补注；`decoder_forward_only_on_stream_source` 断言 `get_total_frames() == None` |
 | v1.32 | 2026-12-18 | T102（处置完成）、T103（新增） | T102 按 09 C-41 路线 B 实现：Xing/Info 索引帧无条件跳过；T103 登记 LAME/Lavc 扩展解析三处错误（magic 只认 LAME、偏移 25..27、漏 529 补偿）+ `skip_out` 单位错误 + padding 截断边界错误，均已修；六样本输出与 ffmpeg/minimp3 高层一致 | `tools/mp3ref/run_gapless.sh`；`cargo test -p audiodec-core --test mp3` |
 | v1.31 | 2026-12-18 | 第十编（新增 T101/T102） | T101：MP3 三条读口缺帧对齐守卫，容量不足一帧也写半帧（C 语言冒烟首跑抓到），已修；T102：Xing/Info 索引帧被当作静音帧输出，交付比 `total_frames` 多一帧，五个种子全中，处置方向待裁定 | `audiodec-ffi/tests/c/run.sh`；`cargo run -p audiodec --example mp3dump` 五样本帧数对照 |
 | v1.30 | 2026-12-18 | T100（处置完成） | `sin` 换纯 Rust 确定性实现（象限归约 + 固定阶 Taylor），新哈希 Linux/Windows 实测一致，CI 加双平台比对 job | `7d8f24c`；两平台 `gen-assets` 输出对照 |

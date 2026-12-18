@@ -293,10 +293,16 @@ pub fn parse_xing(p: &[u8]) -> Option<VbrTag> {
         padding: 0,
         has_lame: false,
     };
-    // LAME 扩展块（LAME tag 规范）：索引字段之后紧跟 36 字节扩展，
-    // 首字节是标签类型字符 —— LAME 写 `LAME`、ffmpeg 写 `Lavc`，只要非 0 即存在，
-    // 不按字符串枚举（否则换一个写入器就漏）。delay 与 padding 各 12 位，位于 21..23；
-    // 存的是编码器一侧的值，播放端还要补上解码器延迟 529（规范的 528+1）。
+    // LAME 扩展块（LAME tag 规范，`lame_mp3_tags` 的 36 字节 MPEG-4/Xing 扩展）：
+    // - 基址：**扩展块首字节**，即 Xing/Info 的 flags 与各可选字段（frames/bytes/TOC/vbr_scale）
+    //   读完之后的位置 `off`；21..23 是相对这个基址，不是相对帧首、也不是相对 Xing 头首字节。
+    // - 首字节是标签类型字符：LAME 写 `LAME`、ffmpeg 写 `Lavc`，只要非 0 即存在，
+    //   不按字符串枚举（否则换一个写入器就漏）。
+    // - `21..23` 三个字节装 delay 与 padding 各 12 位（大端位序），存的是**编码器一侧**的值。
+    // - `+529` / `−529` 是编解码器延迟补偿（规范里的 528 + 1 个解码器延迟样点），
+    //   与偏移量无关；`delay` 用来丢头部样点，`padding` 里的 529 个由解码器自身产生，须扣掉。
+    // 交叉验证：minimp3 `mp3dec_check_vbrtag` 同一布局，六样本实测 delay=1105、padding 与
+    // ffmpeg 输出帧数逐项吻合（09 C-41）。
     if let Some(l) = p.get(off..) {
         if l.len() >= 24 && l.first().is_some_and(|&b| b != 0) {
             tag.has_lame = true;

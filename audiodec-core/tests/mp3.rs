@@ -359,7 +359,16 @@ fn decoder_seek_matches_sequential_on_every_seed() {
     for (name, data) in SEEKS_SEEDS {
         let (all, nch, spf) = decode_all(data);
         let frames = (all.len() / nch) as u64;
-        let landings = [0, 1500, frames / 2, frames.saturating_sub(2000)];
+        // 边界：0（索引帧之后第一个可播放样点）、第一个音频帧、中段、末帧、末帧前一帧（09 C-41）。
+        let landings = [
+            0,
+            spf as u64,
+            spf as u64 + 1,
+            1500,
+            frames / 2,
+            frames.saturating_sub(1),
+            frames.saturating_sub(2000),
+        ];
         for want in landings {
             let mut d = open_mp3(data);
             let actual = d
@@ -429,6 +438,12 @@ fn decoder_forward_only_on_stream_source() {
     }));
     let mut d = Mp3Decoder::new();
     d.open(Box::new(src)).expect("打开流");
+    // 不可 seek：首帧走 `pending` 分支，不解析 Xing/LAME，索引帧与 delay 都不裁（09 C-41 已知边界）。
+    assert_eq!(
+        d.get_total_frames(),
+        None,
+        "不可 seek 的流不解析索引，长度未知"
+    );
     let mut buf = vec![0.0f32; 4096];
     assert!(d.read_f32(&mut buf).expect("读") > 0);
     assert_eq!(d.seek(0), Err(DecodeError::Unsupported));
