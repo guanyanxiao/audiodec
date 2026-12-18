@@ -1,4 +1,4 @@
-# audiodec v1.0.0 使用说明
+# audiodec v1.1.0 使用说明
 
 **一句话：这是一个解码引擎（库），不是播放器。** 它把音频文件解成 PCM，声音要由你自己的程序送去声卡或编码。
 形态和 `libmpg123`、FAAD2、libFLAC 同类：一个动态库 + 一个头文件，Windows 上就是 `.dll` + `.h`。
@@ -16,19 +16,19 @@
 
 | 文件 | 给谁用 | 内容 |
 | --- | --- | --- |
-| `audiodec-1.0.0-win64.zip` | Windows x64（C/C++/C#/Python ctypes） | `audiodec_ffi.dll` + `audiodec_ffi.dll.lib` + 静态库 + `.pdb` + 头文件 |
-| `audiodec-1.0.0-linux-x64.zip` | Linux x86_64 | `libaudiodec_ffi.so` + `.a` + 头文件 |
-| `audiodec-1.0.0-linux-arm64.zip` | Linux ARM64（树莓派 64 位、ARM 服务器） | 同上 |
-| `audiodec-1.0.0-android.zip` | Android（NDK 编译的 JNI 壳） | `jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudiodec_ffi.so` + 头文件 |
-| `audiodec-1.0.0-macos-universal.zip` | macOS（Intel + Apple Silicon 通用） | `libaudiodec_ffi.dylib`（universal）+ `.a` + 头文件 |
-| `audiodec-1.0.0-ios.zip` | iOS | 真机 / 模拟器静态库 `.a` + 头文件（iOS 不允许动态库） |
+| `audiodec-1.1.0-win64.zip` | Windows x64（C/C++/C#/Python ctypes） | `audiodec_ffi.dll` + `audiodec_ffi.dll.lib` + 静态库 + `.pdb` + 头文件 |
+| `audiodec-1.1.0-linux-x64.zip` | Linux x86_64 | `libaudiodec_ffi.so` + `.a` + 头文件 |
+| `audiodec-1.1.0-linux-arm64.zip` | Linux ARM64（树莓派 64 位、ARM 服务器） | 同上 |
+| `audiodec-1.1.0-android.zip` | Android（NDK 编译的 JNI 壳） | `jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudiodec_ffi.so` + 头文件 |
+| `audiodec-1.1.0-macos-universal.zip` | macOS（Intel + Apple Silicon 通用） | `libaudiodec_ffi.dylib`（universal）+ `.a` + 头文件 |
+| `audiodec-1.1.0-ios.zip` | iOS | 真机 / 模拟器静态库 `.a` + 头文件（iOS 不允许动态库） |
 
 每个包旁边都有同名 `.sha256`，下载后可校验：
 
 ```
-Windows : certutil -hashfile audiodec-1.0.0-win64.zip SHA256
-Linux   : sha256sum -c audiodec-1.0.0-linux-x64.zip.sha256
-macOS   : shasum -a 256 -c audiodec-1.0.0-macos-universal.zip.sha256
+Windows : certutil -hashfile audiodec-1.1.0-win64.zip SHA256
+Linux   : sha256sum -c audiodec-1.1.0-linux-x64.zip.sha256
+macOS   : shasum -a 256 -c audiodec-1.1.0-macos-universal.zip.sha256
 ```
 
 所有包内都带：库本体、`audio_decoder.h`、`LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE`、`README.txt`（本说明的精简版）。
@@ -132,6 +132,13 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 - 不可 seek 的流不解析索引：无长度、MP3 的索引帧会作为静音输出、LAME 的 delay/padding 不裁。
 - LAME 扩展的识别判据是“扩展块首字节非 0”，不枚举写入器字符串；已验证 `LAME` / `Lavc` 两种布局。
 
+**帧索引（v1.1.0 起自动）**
+
+- 没有内建索引的文件（转码产出的 flac 通常没有 `SEEKTABLE`），`open_file` 成功后引擎会**自己**在后台线程顺序扫一遍帧、建一张 `(采样号, 字节偏移)` 索引表；不需要你多调任何函数，也不新增 ABI。
+- 索引就绪前（几秒，取决于文件大小与解码速度）`seek` 仍是慢的：要从第 0 帧解到目标。就绪后是常数时间。
+- 实测 44.1kHz/2ch/4 分钟 flac（无 `SEEKTABLE`）：seek 到 50%/85%/90% 分别从 172ms/278ms/300ms 降到 **0.14–0.18ms**；后台扫描 339ms。
+- 只对**文件源**生效；`open_memory` 不建索引（调用方本来就把整块内存握在手里，可自行缓存）。
+
 **已知缺陷（1.x 修）**
 
 - **VBRI 索引的 MP3 流**：能读出帧数，但索引帧会被当静音输出，交付帧数比 `total_frames` 多一帧。
@@ -149,7 +156,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 ## 七、版本口径
 
-本包与 tag `v1.0.0` 的源码一一对应。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
+本包与 tag `v1.1.0` 的源码一一对应。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
 包名、包内说明、程序集版本都从它派生，不在别处另写一份。
 
 工程侧的验收记录（G1–G7 证据、fuzz 账、裁定书）在仓库里：`release-notes/v1.0.0.md`、`09-规范冲突裁定书.md`、`05-已知陷阱与CVE素材库.md`。

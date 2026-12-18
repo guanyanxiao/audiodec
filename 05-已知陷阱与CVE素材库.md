@@ -855,6 +855,10 @@
 | v1.5 | 2026-12-17 | 第十编（新增 T51-T53） | 补录三处实测踩坑：段长位宽分档 + escape 累加、`ms_used` 长度=窗组×`max_sfb`、`scale_factor_grouping` 位 1 表示同组 | FFmpeg `aacdec.c` `decode_band_types()`/`decode_mid_side_stereo()`/`ics_info` 分组循环 + FAAD2 2.11.4 `syntax.c` `section_data()`/`window_grouping_info()`（两份独立实现一致） |
 | v1.4 | 2026-12-17 | 第十编（新增 T39-T50） | 补录 AAC-LC 专项 12 条：零长度 section、码本 11 escape 无上限、反量化索引越界、比例因子差分越界、PNS 噪声能量语义与溢出、`ms_mask_present==3` 保留值、common_window 重复解析、强度立体声 pos=15、短窗分组末组、多元素 rdb、ADTS 异常帧语义；每条标 `[V]/[I]` 与来源 | 外部前辈记录（FFmpeg PR #26811、FAAD2 2.11.3 ChangeLog、FFmpeg aac.c/aacdec.c）+ 09 C-30 |
 
+| T97 | `seek` 在无 `SEEKTABLE` 的 FLAC 上退化为线性解码 | 没有索引点时 `seek` 只能从第 0 帧解到目标，耗时正比于目标位置；转码产出的 flac 普遍不带 `SEEKTABLE`，表现是"点进度条像在加载"。修法：`Decoder::build_seek_index` 顺序扫帧产出 `(采样号, 相对首帧字节偏移)`，`set_seek_index` 注入后走既有二分；FFI 在 `open_file` 后自动起后台线程用**独立句柄 + 独立实例**扫描，解码线程在下一次 `read/seek` 时注入，保持"同一 ctx 禁止并发" | 192kHz/4 分钟真实 flac：seek 90% 3015ms → 索引后 <10ms；44.1kHz 合成样本 300ms → 0.15ms；`flac_index.rs` 50 个随机点落点与线性解码逐样本一致 |
+| v1.25 | 2026-12-18 | 第十编（新增 T97） | 无 SEEKTABLE 的 FLAC `seek` 退化与自动后台索引方案；索引对调用方零 API 变更 | `flac_index.rs` 两个用例；192kHz 真实文件与 44.1kHz 合成样本计时 |
+
+
 ---
 
 本素材库为活文档：**只增不减**。任何 T 编号对应的行为在实现中被触发，即为缺陷（01 第十编）。
