@@ -147,10 +147,11 @@ jobs:
       - name: cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: build
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
           set -euo pipefail
+          # runner 上 NDK 路径在 ANDROID_NDK_ROOT / ANDROID_HOME/ndk 下，`ANDROID_NDK_LATEST_HOME` 可能为空
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-$(ls -d "${ANDROID_HOME}/ndk/"* | sort -V | tail -1)}"
+          echo "NDK=$ANDROID_NDK_HOME"
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o dist/jniLibs build --release -p audiodec-ffi
           find dist/jniLibs -name "*.so" | sort
       - name: package + upload
