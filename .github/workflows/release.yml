@@ -54,36 +54,63 @@ jobs:
           Copy-Item include/audio_decoder.h $dir
           Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE $dir
 
-          # 包内说明：调用形态与版本口径
+          # 包内说明：调用形态与版本口径（示例与 include/audio_decoder.h 逐符号对齐）
           $readme = @"
-          audiodec $ver — Windows x64 解码引擎（C ABI）
+          audiodec $ver — Windows x64 解码引擎（C ABI，ABI 版本 1）
 
           内容
             audiodec_ffi.dll        动态库（cdylib）
-            audiodec_ffi.dll.lib    导入库（MSVC 链接用）
+            audiodec_ffi.dll.lib    导入库（MSVC / MinGW 链接用）
+            audiodec_ffi.lib        静态库（staticlib，可选，需自行链接 C 运行时）
             audio_decoder.h         手写头文件（C11 可用，无 bindgen）
             NOTICE      许可：无；MP3 数值表取自 minimp3（CC0）
             audiodec_ffi.pdb        调试符号（可选，宿主调试用）
 
           支持格式：WAV(PCM) / FLAC / MP3 Layer III / AAC-LC(ADTS)
 
-          最短用法（C）：
+          最短用法（C11，完整可编译）：
+            #include <stdio.h>
             #include "audio_decoder.h"
-            AudioDecoder *d = audio_decoder_open_file("in.mp3");
-            if (!d) { fprintf(stderr, "%s\n", audio_decoder_last_error(NULL)); return 1; }
-            uint32_t ch = audio_decoder_channels(d);
-            float buf[4096 * 8];
-            size_t n;
-            while ((n = audio_decoder_read_f32(d, buf, 4096 * 8)) > 0) {
-                /* buf 里是交织 float32，样本数 = n，恒为 ch 的整数倍 */
-                fwrite(buf, sizeof(float), n, out);
+
+            int main(void) {
+                FILE *out = fopen("out.f32", "wb");
+                AudioDecoderContext *ctx = audio_decoder_new();
+                if (!ctx) return 1;
+                if (audio_decoder_open_file(ctx, "in.mp3") != AUDIO_DECODER_OK) {
+                    fprintf(stderr, "%s\n", audio_decoder_last_error(ctx));
+                    audio_decoder_free(ctx);
+                    return 1;
+                }
+                uint32_t rate = 0, mask = 0;
+                uint8_t ch = 0, bits = 0, valid = 0, fmt = 0;
+                audio_decoder_get_pcm_format(ctx, &rate, &ch, &bits, &valid, &fmt, &mask);
+
+                float buf[4096 * 8];
+                size_t n = 0;
+                while (audio_decoder_read_f32(ctx, buf, sizeof buf / sizeof buf[0], &n)
+                       == AUDIO_DECODER_OK && n > 0) {
+                    fwrite(buf, sizeof(float), n, out);   /* n = 交织元素数，恒为 ch 的整数倍 */
+                }
+
+                uint64_t frames = 0;
+                int32_t known = 0;
+                audio_decoder_get_total_frames(ctx, &frames, &known);  /* known==0 时 frames 未定义 */
+
+                audio_decoder_free(ctx);
+                fclose(out);
+                return 0;
             }
-            audio_decoder_free(d);
+
+          链接
+            MSVC : cl main.c audiodec_ffi.dll.lib        （运行时把 audiodec_ffi.dll 放 exe 同目录）
+            MinGW: gcc main.c -L. -l:audiodec_ffi.dll.lib -o app.exe
 
           语义要点
-            read_* 返回交织样本元素数，恒为声道数整数倍（末帧不返半帧）
+            句柄先 audio_decoder_new()，再 open_*；所有 open/read/seek 都是 int32_t 返回码，0 为 OK
+            read_* 返回交织元素数（不是字节、不是帧），恒为声道数整数倍；EOF 返回 OK 且 elems_written = 0
             位置单位是采样帧：seek / get_position / get_total_frames 都为帧
-            无索引/不可 seek 的流 total_frames 返回 0 表示未知
+            total_frames 必须同时看 known 出参：known == 0 时帧数未定义（无索引 / 不可 seek 流）
+            同一 ctx 不得并发使用、不得跨线程迁移；错误串指针归库所有，禁止 free
             本包与 tag $tag 的源码一一对应；版本号取自 Cargo.toml，与 tag 一致
           "@
           Set-Content -Path "$dir/README.txt" -Value $readme -Encoding utf8
