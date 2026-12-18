@@ -287,6 +287,30 @@ fn decode_all(data: &[u8]) -> (Vec<f32>, usize, usize) {
     (all, nch, spf)
 }
 
+/// 02 4.3（T101）：容量不足一帧 → InvalidArg；返回值必为声道数整数倍，尾部残余不得写入。
+#[test]
+fn read_buffer_smaller_than_frame_is_invalid_arg() {
+    let data = include_bytes!("../../fuzz/seeds/mp3_decode/t.mp3");
+    let mut d = open_mp3(data);
+    let channels = usize::from(d.get_pcm_format().channels);
+    assert!(channels >= 2, "该样本必须是多声道，否则用例无意义");
+
+    let mut one = [0.0f32; 1];
+    assert_eq!(
+        d.read_f32(&mut one).expect_err("容量 < channels 必须拒绝"),
+        DecodeError::InvalidArg
+    );
+    assert_eq!(one, [0.0], "拒绝时不得写入任何字节");
+    assert_eq!(d.get_position(), 0);
+
+    // 容量 = channels + 1：只允许写满一帧，多出来的那个元素保持原值。
+    let mut overflow = vec![9.0f32; channels + 1];
+    let n = d.read_f32(&mut overflow).expect("读");
+    assert_eq!(n % channels, 0, "返回值必须是声道数整数倍");
+    assert_eq!(n, channels);
+    assert_eq!(overflow[channels], 9.0, "尾部残余不得写入");
+}
+
 /// 落点后第 2 帧起逐位相同，落点帧 ≤1e-5（09 C-38：QMF 跨帧历史占 1 帧）。
 #[test]
 fn decoder_seek_matches_sequential_on_every_seed() {

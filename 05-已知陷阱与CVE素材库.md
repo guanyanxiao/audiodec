@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.30
+**版本**：v1.31
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -749,6 +749,26 @@
 - 必守：凡是"素材由工具确定性生成、并把哈希写进文档"的地方，**不许依赖平台数学库**；`f32::sin/cos/exp/powf` 都是平台相关，整数运算与四则运算才是确定性的。大参数归约误差按 `n × (π/2 的表示误差)` 增长，1e6 rad 量级仍有 ~1e-8，够音频用；要更大就得 Payne–Hanek。
 - 关联：`xtask/src/assets.rs`、03 第七编 7.3、`.github/workflows/ci.yml` 的 `asset-hash` 两个 job、`bench_results/`。
 
+### T101 MP3 `read_*` 没有帧对齐守卫：容量不足一帧仍写出半帧 `[V]`
+
+- 现象：C 语言冒烟（`audiodec-ffi/tests/c/run.sh`，第一次真用 `cc` 编译头文件）在 `t.mp3`（44.1 kHz / 2ch）上报 `不足一帧的读取 rc=0 got=1`。同一调用在 wav/flac/aac 上都正确返回 `INVALID_ARG`。
+- 成因：只有 MP3 的 `read_f32` 用 `while out < buffer.len()` 直接吃任意长度切片，既没有 `n = len / channels == 0 → InvalidArg` 的入口守卫，也没有把每轮 `want` 截到整帧；`read_i16`/`read_i32` 走同一实现，因此三条读口一起越界。WAV/FLAC/AAC 各自都有 `cap_frames == 0` 守卫，所以只有有损那条漏了。
+- 影响：调用方按"元素数"给容量时（C 侧最容易这么写），会拿到半帧数据，且 `get_position()` 只按 `out / nch` 前进，位置与实际交付脱节——直接违反 01 位置诚实铁律与 02 4.3。
+- 处置（已完成）：`read_f32` 入口算 `cap_elems = len / nch * nch`，`== 0` 返回 `InvalidArg`，循环与 `want` 全部改用 `cap_elems`，尾部残余不写。PCM 内容不变，bit-exact 基线不用重算。
+- 回归：`audiodec-core/tests/mp3.rs::read_buffer_smaller_than_frame_is_invalid_arg`（容量 1 拒绝且不写字节、位置不动；容量 `channels+1` 只写满一帧）；C 侧由 `run.sh` 的 `ch > 1` 分支覆盖。
+- 必守：**几何约束（帧对齐）属于 `read_*` 的入口条件，不属于调用方**。任何"按元素容量"的接口都必须先做 `len / channels` 检查，"上游会给我整帧"是假设，不是保证。
+
+### T102 MP3 的 Xing/Info 索引帧被当作一帧静音输出，实际交付比 `get_total_frames()` 多一帧 `[V]`（**待裁定**）
+
+- 现象：五个 MP3 种子全部"多一帧"——`t/t_a` 声明 46,080 帧、实交付 47,232；`t_c` 49,536→50,688；`t_d` 23,616→24,192；`t_e` 9,216→9,792，差额恒等于 1 个 `samples_per_frame`。首帧 PCM 实测 `max|x| = 0.0`（纯静音），第 2 帧起才是真实信号；末帧有声，说明不是尾部多解。
+- 成因：`open()` 只把 LAME `delay` 写进 `skip_out`，没处理"首帧是 Xing/Info 索引帧"这件事。索引帧本身是合法 MPEG 帧但无音频，`parse_first_frame_vbr` 只从中读 `frames × spf` 作为 `total_frames`（Xing 的帧数**不含**索引帧自身），而解码循环仍从这一帧开始输出，于是开头多 1152（MPEG-2/2.5 为 576）个静音样点，`get_position()` 收尾也停在 `total + spf`。
+- 为什么一直没被发现：`mp3bitexact` 的基线 `expected.tsv` 记的就是多一帧的结果（`t.mp3 47232`），比对的是"我们自己的历史输出"，不是"长度是否自洽"；`get_total_frames()` 与 `read_*` 之间没有交叉用例，C 冒烟是第一次同时问这两个数。
+- 未决：两条路都能自洽，但会动到不同的既有证据——
+  1. **丢索引帧**：`open()` 时若首帧带 Xing/Info 且无 LAME delay，`skip_out += spf`。输出变成 46,080 = 索引口径，`total_frames` 与交付一致；代价是 PCM 少了开头一帧，`expected.tsv` 六个样本与 09 C-27 表里的 MD5 都要重算，且要与 minimp3 重新对拍（若参考也输出索引帧，bit-exact 基线会先红）。
+  2. **改长度口径**：`total_frames = (index_frames + 1) × spf`（索引帧被交付就计入）。PCM 与 09 证据完全不动，代价是"可播放帧数"与 Xing 索引、与 ffmpeg（该样本按 1.000 s 输出 44,100 帧）都对不上，等于自定一套长度语义。
+- 现状：未改代码。C 冒烟的默认样本集**不含 MP3**，`run.sh` 里有指向本条的注释，避免带着这个不一致进 CI。
+- 必守：`total_frames` 与"实际交付帧数"必须能互相验证，**一个门槛只认一个来源**（与 C-27 同一类错误：让既有输出反向定义判据）。
+
 ### T98 AAC 热路径每帧分配：解析级 `Vec` 重建 + 元素槽懒增长 `[V]`
 
 - 现象：G5 的计数分配器用例（`audiodec-ffi/tests/memory_budget.rs`）第一次跑就把 AAC 照出来——`read_f32` 期间每帧都在分配，8 次读取累计 66 次；wav/flac/mp3 同时是 0。03 第三编 3.1 明确 `read_*` 零分配，属真缺陷，不是测量噪声。
@@ -790,6 +810,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.31 | 2026-12-18 | 第十编（新增 T101/T102） | T101：MP3 三条读口缺帧对齐守卫，容量不足一帧也写半帧（C 语言冒烟首跑抓到），已修；T102：Xing/Info 索引帧被当作静音帧输出，交付比 `total_frames` 多一帧，五个种子全中，处置方向待裁定 | `audiodec-ffi/tests/c/run.sh`；`cargo run -p audiodec --example mp3dump` 五样本帧数对照 |
 | v1.30 | 2026-12-18 | T100（处置完成） | `sin` 换纯 Rust 确定性实现（象限归约 + 固定阶 Taylor），新哈希 Linux/Windows 实测一致，CI 加双平台比对 job | `7d8f24c`；两平台 `gen-assets` 输出对照 |
 | v1.29 | 2026-12-18 | T100（新增） | `gen-assets` 的"确定性"只在本机成立：`f32::sin` 走平台 libm，Linux/Windows 生成物哈希不同（字节数相同） | 两平台 `assets.json` 哈希对照；处置待裁定 |
 | v1.28 | 2026-12-18 | T99（新增） | 新建 `decode_probe` 首跑抓到混流：MP3 码流内换采样率/声道导致 `seek` 返回 `Internal`；改为 `InvalidData` + 码流一致性检查 | 回归 `mixed_stream_headers_rejected_and_seek_stays_classified` |

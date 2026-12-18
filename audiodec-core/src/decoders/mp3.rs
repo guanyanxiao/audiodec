@@ -687,8 +687,14 @@ impl Decoder for Mp3Decoder {
     #[allow(clippy::indexing_slicing)]
     fn read_f32(&mut self, buffer: &mut [f32]) -> Result<usize, DecodeError> {
         let nch = usize::from(self.pcm_fmt.channels).max(1);
+        // 02 4.3（T101）：容量不足一帧 → InvalidArg 且不写任何字节；
+        // 容量不是帧整数倍时只写到最后一整帧，尾部残余丢弃。
+        let cap_elems = buffer.len() / nch * nch;
+        if cap_elems == 0 {
+            return Err(DecodeError::InvalidArg);
+        }
         let mut out = 0usize;
-        while out < buffer.len() {
+        while out < cap_elems {
             if self.pcm_pos >= self.pcm.len() && !self.decode_one()? {
                 break;
             }
@@ -702,7 +708,7 @@ impl Decoder for Mp3Decoder {
                     continue;
                 }
             }
-            let mut want = (buffer.len() - out).min(self.pcm.len() - self.pcm_pos);
+            let mut want = (cap_elems - out).min(self.pcm.len() - self.pcm_pos);
             // 尾部填充同理：有 LAME 填充时才按可播放帧数截断。
             if self.padding_samples > 0 {
                 if let Some(total) = self.total_frames {

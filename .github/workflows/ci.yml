@@ -58,6 +58,33 @@ jobs:
       - name: abi-check
         run: cargo run -q -p xtask -- abi-check
 
+  # docs/00 第二编 G2：真用 C 编译器编译手写头文件并链接 release 交付物。
+  # `nm` 只比对名字，语法/类型/调用约定/链接名它一概看不见——那部分只有这里能验。
+  ffi-c-smoke:
+    name: ffi C smoke (G2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: build cdylib + cc + run
+        run: audiodec-ffi/tests/c/run.sh
+
+  # docs/00 第一编：MSRV = 1.88 必须真的能构建，否则"冻结写死"只是文档。
+  msrv:
+    name: msrv (1.88.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+      - name: cargo check
+        run: cargo check -q --workspace --all-targets
+
   # docs/03 第八编 8.2：G4 累计 fuzz 计时的复算。账本是人手追加的，
   # 这里只重算秒数列，并与最新“G4 累计快照”交叉校验；判定取两者较小值（≥72 CPU 小时）。
   # PR 的 fuzz smoke 与本地 ad-hoc 不计入，这是 8.2 写死的口径。
