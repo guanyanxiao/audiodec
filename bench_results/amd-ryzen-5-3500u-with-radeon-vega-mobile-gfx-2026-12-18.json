@@ -3,20 +3,20 @@
   "cores": 8,
   "os": "Microsoft Windows NT 10.0.26300.0",
   "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09) host=x86_64-pc-windows-gnu",
-  "commit": "a19766d",
+  "commit": "2b84a5b",
   "reference_only": false,
   "criterion": "median.point_estimate",
   "benches": [
-    { "id": "first_frame_latency/aac_44k_stereo", "median_ms": 0.2735 },
-    { "id": "first_frame_latency/flac_16k_stereo_16bit", "median_ms": 0.2661 },
-    { "id": "first_frame_latency/mp3_44k_stereo", "median_ms": 0.0754 },
-    { "id": "first_frame_latency/wav_44k_stereo_16bit", "median_ms": 0.0386 },
-    { "id": "large_10min/mid_seek_plus_30s", "median_ms": 3.0213 },
-    { "id": "seek_random_1000/mp3_seed", "median_ms": 749.1497 },
-    { "id": "seek_random_1000/wav_10min", "median_ms": 0.5167 },
-    { "id": "throughput/aac_44k_stereo", "median_ms": 16.3319 },
-    { "id": "throughput/flac_16k_stereo_16bit", "median_ms": 2.9095 },
-    { "id": "throughput/mp3_44k_stereo", "median_ms": 4.2784 },
-    { "id": "throughput/wav_44k_stereo_16bit", "median_ms": 16.3007 }
+    { "id": "first_frame_latency/aac_44k_stereo", "median_ms": 0.3698 },
+    { "id": "first_frame_latency/flac_16k_stereo_16bit", "median_ms": 0.3357 },
+    { "id": "first_frame_latency/mp3_44k_stereo", "median_ms": 0.1220 },
+    { "id": "first_frame_latency/wav_44k_stereo_16bit", "median_ms": 0.0505 },
+    { "id": "large_10min/mid_seek_plus_30s", "median_ms": 4.4141 },
+    { "id": "seek_random_1000/mp3_seed", "median_ms": 979.4545 },
+    { "id": "seek_random_1000/wav_10min", "median_ms": 1.0252 },
+    { "id": "throughput/aac_44k_stereo", "median_ms": 18.0353 },
+    { "id": "throughput/flac_16k_stereo_16bit", "median_ms": 2.1463 },
+    { "id": "throughput/mp3_44k_stereo", "median_ms": 4.4069 },
+    { "id": "throughput/wav_44k_stereo_16bit", "median_ms": 14.6611 }
   ]
 }
