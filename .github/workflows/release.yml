@@ -49,9 +49,34 @@ jobs:
             || { echo "以下代码文件与 $TAG 不一致，拒绝出包："; git diff --name-only "$TAG" -- audiodec-core audiodec-io audiodec-ffi audiodec xtask include Cargo.toml Cargo.lock; exit 1; }
           echo "源码与 $TAG 一致（代码目录无差异）"
 
+  # 先确保 Release 存在：各平台 job 只用 `gh release upload`，release 不存在会直接报 "release not found"。
+  # 之前这一步靠人工先建，漏了就整轮失败；现在由流水线自己建（存在则跳过，重跑安全）。
+  release:
+    name: ensure release
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gh release create (if missing)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG 已存在，跳过创建"
+            exit 0
+          fi
+          if [ -f "release-notes/$TAG.md" ]; then
+            gh release create "$TAG" --title "audiodec $TAG" --verify-tag --notes-file "release-notes/$TAG.md"
+          else
+            gh release create "$TAG" --title "audiodec $TAG" --verify-tag --generate-notes
+          fi
+
   windows:
     name: windows x64 (dll, 动态 + 静态 CRT)
-    needs: version
+    needs: [version, release]
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'windows')
     runs-on: windows-latest
     steps:
@@ -125,7 +150,7 @@ jobs:
 
   linux:
     name: linux ${{ matrix.arch }}
-    needs: version
+    needs: [version, release]
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'linux')
     runs-on: ubuntu-latest
     strategy:
@@ -178,7 +203,7 @@ jobs:
 
   android:
     name: android (arm64/armv7/x86_64)
-    needs: version
+    needs: [version, release]
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'android')
     runs-on: ubuntu-latest
     steps:
@@ -213,7 +238,7 @@ jobs:
 
   macos:
     name: macos universal (dylib)
-    needs: version
+    needs: [version, release]
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'macos')
     runs-on: macos-latest
     steps:
@@ -249,7 +274,7 @@ jobs:
 
   ios:
     name: ios static libs
-    needs: version
+    needs: [version, release]
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'ios')
     runs-on: macos-latest
     steps:
