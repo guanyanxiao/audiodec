@@ -100,7 +100,7 @@ jobs:
           Get-ChildItem target/release -Filter "*audiodec_ffi*.lib" | ForEach-Object { Copy-Item $_.FullName $dir }
           Get-ChildItem target/release -Filter "audiodec_ffi.pdb" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName $dir }
           Copy-Item include/audio_decoder.h $dir
-          Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE $dir
+          Copy-Item NOTICE $dir
           Copy-Item docs/ffi-usage.txt "$dir/README.txt"
           Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
 
@@ -124,7 +124,7 @@ jobs:
           Copy-Item target-static/release/audiodec_ffi.dll $dir
           Get-ChildItem target-static/release -Filter "*audiodec_ffi*.lib" | ForEach-Object { Copy-Item $_.FullName $dir }
           Copy-Item include/audio_decoder.h $dir
-          Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE $dir
+          Copy-Item NOTICE $dir
           Copy-Item docs/ffi-usage.txt "$dir/README.txt"
           Add-Content "$dir/README.txt" -Encoding utf8 -Value @(
             "",
@@ -195,7 +195,7 @@ jobs:
           dir="dist/$name"; mkdir -p "$dir"
           cp "target/$TARGET/release/libaudiodec_ffi.so" "$dir" 2>/dev/null || true
           cp "target/$TARGET/release/libaudiodec_ffi.a" "$dir" 2>/dev/null || true
-          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cp include/audio_decoder.h NOTICE "$dir"
           cp docs/ffi-usage.txt "$dir/README.txt"
           (cd dist && zip -qr "$name.zip" "$name")
           (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
@@ -230,7 +230,7 @@ jobs:
           name="audiodec-$VER-android"
           dir="dist/$name"; mkdir -p "$dir"
           cp -r dist/jniLibs "$dir/"
-          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cp include/audio_decoder.h NOTICE "$dir"
           cp docs/ffi-usage.txt "$dir/README.txt"
           (cd dist && zip -qr "$name.zip" "$name")
           (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
@@ -265,7 +265,7 @@ jobs:
           lipo -create -output "$dir/libaudiodec_ffi.a" \
             target/x86_64-apple-darwin/release/libaudiodec_ffi.a \
             target/aarch64-apple-darwin/release/libaudiodec_ffi.a
-          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cp include/audio_decoder.h NOTICE "$dir"
           cp docs/ffi-usage.txt "$dir/README.txt"
           lipo -info "$dir/libaudiodec_ffi.dylib"
           (cd dist && zip -qr "$name.zip" "$name")
@@ -297,7 +297,7 @@ jobs:
           dir="dist/$name"; mkdir -p "$dir"
           cp target/aarch64-apple-ios/release/libaudiodec_ffi.a "$dir/libaudiodec_ffi-device.a"
           cp target/aarch64-apple-ios-sim/release/libaudiodec_ffi.a "$dir/libaudiodec_ffi-sim-arm64.a"
-          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cp include/audio_decoder.h NOTICE "$dir"
           cp docs/ffi-usage.txt "$dir/README.txt"
           cat >> "$dir/README.txt" <<EOF
 

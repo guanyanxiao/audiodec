@@ -4,7 +4,6 @@ description = "audiodec 的纯解码核心：no_std + alloc，无任何 IO 实�
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 authors.workspace = true
 repository.workspace = true
 

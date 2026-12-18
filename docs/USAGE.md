@@ -8,7 +8,7 @@
 | 可解码 | WAV（PCM 8/16/24/32-bit、float 32/64）、FLAC（16/20/24 bit）、MP3（Layer III）、AAC-LC（ADTS） |
 | 明确不支持 | ADIF 容器、AAC 的 SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装、MP3 Layer I/II、free-format 码率；不做编码 |
 | C ABI | ABI 版本 1，手写头文件 `audio_decoder.h`，无 bindgen，C11 可直接用 |
-| 许可 | 无，保留所有权利；MP3 数值表取自 minimp3（CC0 1.0）的数据，算法独立重写，见包内 `NOTICE` |
+| 许可 | 无，保留所有权利，未授予使用许可；MP3 数值表取自 minimp3（CC0 1.0）的数据，算法独立重写，见包内 `NOTICE` |
 
 **本库的边界：只做解码，不装策略。**
 
@@ -41,7 +41,7 @@ Linux   : sha256sum -c audiodec-1.1.3-linux-x64.zip.sha256
 macOS   : shasum -a 256 -c audiodec-1.1.3-macos-universal.zip.sha256
 ```
 
-所有包内都带：库本体、`audio_decoder.h`、`LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE`、`README.txt`（本说明的精简版）。
+所有包内都带：库本体、`audio_decoder.h`、`NOTICE`、`README.txt`（本说明的精简版）。
 
 ---
 
@@ -173,7 +173,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 ## 六、许可与法务提示
 
-- 代码：保留所有权利，未授予使用许可。
+- 代码：保留所有权利，未授予使用许可。商用或集成前须取得维护者书面授权。
 - MP3 数值表（哈夫曼表、合成窗等**数据**）取自 minimp3（CC0 1.0），算法为本项目独立重写，溯源见包内 `NOTICE`。
 - **专利提示**：MP3 / AAC 相关专利池的授权与本库无关，商用分发前请自行评估（头文件开头也写了这一条）。
 
