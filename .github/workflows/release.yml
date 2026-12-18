@@ -1,0 +1,108 @@
+name: release artifacts
+
+# 打 tag 或手动触发时，编译 Windows x64 交付物（dll + 导入库 + 头文件 + 许可）并挂到对应 Release。
+# 版本号唯一来源是根 Cargo.toml 的 [workspace.package] version；包名、说明文件里的版本都从它取。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（如 v1.0.0）"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-dll:
+    name: windows x64 dll package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: build cdylib
+        shell: pwsh
+        run: cargo build --release -p audiodec-ffi
+
+      - name: assemble package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $name = "audiodec-$ver-win64"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+          # 交付物：动态库 + 导入库 + 调试符号（PDB 供宿主调试用，可删）
+          Copy-Item target/release/audiodec_ffi.dll $dir
+          $libs = Get-ChildItem target/release -Filter "*audiodec_ffi*.lib" -ErrorAction SilentlyContinue
+          foreach ($l in $libs) { Copy-Item $l.FullName $dir }
+          $pdb = Get-ChildItem target/release -Filter "audiodec_ffi.pdb" -ErrorAction SilentlyContinue
+          foreach ($p in $pdb) { Copy-Item $p.FullName $dir }
+
+          # 头文件与许可（MP3 数值表来自 minimp3，NOTICE 必须随包）
+          Copy-Item include/audio_decoder.h $dir
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE $dir
+
+          # 包内说明：调用形态与版本口径
+          $readme = @"
+          audiodec $ver — Windows x64 解码引擎（C ABI）
+
+          内容
+            audiodec_ffi.dll        动态库（cdylib）
+            audiodec_ffi.dll.lib    导入库（MSVC 链接用）
+            audio_decoder.h         手写头文件（C11 可用，无 bindgen）
+            NOTICE      许可：无；MP3 数值表取自 minimp3（CC0）
+            audiodec_ffi.pdb        调试符号（可选，宿主调试用）
+
+          支持格式：WAV(PCM) / FLAC / MP3 Layer III / AAC-LC(ADTS)
+
+          最短用法（C）：
+            #include "audio_decoder.h"
+            AudioDecoder *d = audio_decoder_open_file("in.mp3");
+            if (!d) { fprintf(stderr, "%s\n", audio_decoder_last_error(NULL)); return 1; }
+            uint32_t ch = audio_decoder_channels(d);
+            float buf[4096 * 8];
+            size_t n;
+            while ((n = audio_decoder_read_f32(d, buf, 4096 * 8)) > 0) {
+                /* buf 里是交织 float32，样本数 = n，恒为 ch 的整数倍 */
+                fwrite(buf, sizeof(float), n, out);
+            }
+            audio_decoder_free(d);
+
+          语义要点
+            read_* 返回交织样本元素数，恒为声道数整数倍（末帧不返半帧）
+            位置单位是采样帧：seek / get_position / get_total_frames 都为帧
+            无索引/不可 seek 的流 total_frames 返回 0 表示未知
+            本包与 tag $tag 的源码一一对应；版本号取自 Cargo.toml，与 tag 一致
+          "@
+          Set-Content -Path "$dir/README.txt" -Value $readme -Encoding utf8
+
+          # 打包 + 校验和（与发行页并列上传，便于校验下载完整性）
+          Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content "dist/$name.zip.sha256" -Encoding ascii -NoNewline
+          "version=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: upload to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          gh release view "$env:tag" *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create "$env:tag" --title "$env:tag" --generate-notes }
+          gh release upload "$env:tag" "dist/audiodec-$env:version-win64.zip" "dist/audiodec-$env:version-win64.zip.sha256" --clobber
+          gh release view "$env:tag" --json assets --jq '.assets[].name'
