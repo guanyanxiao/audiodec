@@ -37,6 +37,88 @@ pub const ABI_VERSION: i32 = 1;
 /// `open_memory` 的入参上限：2GiB（C-04）。
 const MAX_MEMORY_BYTES: usize = 2 << 30;
 
+/// 索引扫描的读取限速：每秒最多读这么多字节，超了就让出时间片。
+/// 索引只值"省几次读盘"，没理由占满磁盘带宽。
+const INDEX_READ_BYTES_PER_SEC: u64 = 32 << 20;
+
+/// 索引线程起跑前的让路窗口：切歌后的头一秒留给播放，索引晚点开始毫无损失
+/// （锚点定位已能立刻 seek，索引只值几次读盘）。
+const INDEX_WARMUP: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// 只给索引扫描用的限速源：累计读量与已用时间对账，超速就 sleep 补齐。
+struct PacedSource {
+    inner: FileSource,
+    budget: u64,
+    started: std::time::Instant,
+}
+
+impl PacedSource {
+    fn new(inner: FileSource) -> Self {
+        Self {
+            inner,
+            budget: 0,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// 读满 `budget` 字节后，按额定速率补睡差额。
+    fn pace(&self) {
+        let due = std::time::Duration::from_secs_f64(
+            self.budget as f64 / INDEX_READ_BYTES_PER_SEC as f64,
+        );
+        if let Some(slack) = due.checked_sub(self.started.elapsed()) {
+            std::thread::sleep(slack);
+        }
+    }
+}
+
+impl AudioSource for PacedSource {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+        let n = self.inner.read(buf)?;
+        self.budget = self.budget.saturating_add(n as u64);
+        self.pace();
+        Ok(n)
+    }
+
+    fn seek(&mut self, pos: audiodec_core::SeekFrom) -> Result<u64, SourceError> {
+        self.inner.seek(pos)
+    }
+
+    fn position(&self) -> u64 {
+        self.inner.position()
+    }
+
+    fn len_hint(&self) -> Option<u64> {
+        self.inner.len_hint()
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn peek(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+        self.inner.peek(buf)
+    }
+}
+
+/// 把当前线程优先级降到最低：索引只是"省几次读盘"的加速件，没理由和播放抢 CPU。
+/// 失败不处理——这只是尽力让路。
+#[cfg(windows)]
+fn lower_thread_priority() {
+    // THREAD_PRIORITY_LOWEST = -2（WinBase.h）；只作用于当前线程的伪句柄。
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(handle: isize, priority: i32) -> i32;
+    }
+    // SAFETY: 两个调用都不访问内存，入参是当前线程伪句柄与常量。
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), -2);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_thread_priority() {}
+
 /// 帧索引点：`(采样号, 相对首帧字节偏移)`。
 type SeekIndexPoints = Vec<(u64, u64)>;
 /// 后台索引线程的投递槽类型。
@@ -99,11 +181,14 @@ impl AudioDecoderContext {
         self.index_slot = Some(slot);
         // 独立文件句柄 + 独立解码器实例：不碰正在播放的 ctx，符合「同一 ctx 禁止并发」。
         std::thread::spawn(move || {
+            // 先让路，再降优先级，最后才扫。
+            std::thread::sleep(INDEX_WARMUP);
+            lower_thread_priority();
             let Ok(src) = FileSource::open(&path) else {
                 return;
             };
             let mut scanner = FlacDecoder::new();
-            if scanner.open(Box::new(src)).is_err() {
+            if scanner.open(Box::new(PacedSource::new(src))).is_err() {
                 return;
             }
             let Ok(points) = scanner.build_seek_index() else {
