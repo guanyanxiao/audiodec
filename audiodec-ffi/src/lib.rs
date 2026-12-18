@@ -37,6 +37,11 @@ pub const ABI_VERSION: i32 = 1;
 /// `open_memory` 的入参上限：2GiB（C-04）。
 const MAX_MEMORY_BYTES: usize = 2 << 30;
 
+/// 帧索引点：`(采样号, 相对首帧字节偏移)`。
+type SeekIndexPoints = Vec<(u64, u64)>;
+/// 后台索引线程的投递槽类型。
+type IndexSlot = Arc<Mutex<Option<SeekIndexPoints>>>;
+
 /// 不透明句柄。
 pub struct AudioDecoderContext {
     /// 实际解码器由探测结果决定（WAV / FLAC），对外只暴露 trait 契约。
@@ -50,7 +55,7 @@ pub struct AudioDecoderContext {
     /// 后台索引线程的投递槽。只有「文件源 + 无内建索引」时存在；
     /// 线程扫完把点放进来，解码线程在下一次 read/seek 时取走并注入，
     /// 保证对 decoder 的写入始终只发生在调用方线程上。
-    index_slot: Option<Arc<Mutex<Option<Vec<(u64, u64)>>>>>,
+    index_slot: Option<IndexSlot>,
 }
 
 impl AudioDecoderContext {
@@ -88,7 +93,7 @@ impl AudioDecoderContext {
         if self.format_label != Format::Flac.as_str() || self.decoder.has_seek_index() {
             return;
         }
-        let slot: Arc<Mutex<Option<Vec<(u64, u64)>>>> = Arc::new(Mutex::new(None));
+        let slot: IndexSlot = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
         let path = path.to_owned();
         self.index_slot = Some(slot);
