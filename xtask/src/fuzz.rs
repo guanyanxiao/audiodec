@@ -172,10 +172,17 @@ pub fn run() -> Result<bool, String> {
     for (target, seconds) in &totals.unknown {
         println!("警告：`{target}` 不在 G4 口径内的未知 target，未计入求和（{seconds} s）");
     }
+    decide(&totals)
+}
 
+/// 判定：`min(机器求和, 最新 G4 快照) ≥ 72 CPU 小时`。
+///
+/// 缺快照行按未达标处理——否则删掉快照就能绕开取小、回到虚高的求和口径。
+fn decide(totals: &Totals) -> Result<bool, String> {
     let Some((date, snapshot, _)) = totals.snapshot.clone() else {
-        println!("账本里没有 G4 累计快照行：判定按机器求和，仅作参考");
-        return verdict(totals.g4);
+        println!("账本里没有 G4 累计快照行：视为未达标（03 8.2 要求有可交叉校验的快照行）");
+        println!("判定：未达标（补写一行 `全项目` / `G4 累计快照` 后重跑本命令）");
+        return Ok(false);
     };
     println!(
         "最新快照（{date}）：{} s = {:.1}%",
@@ -276,6 +283,16 @@ mod tests {
     fn gate_is_conservative() {
         assert!(verdict(TARGET_SECONDS).expect("达标"));
         assert!(!verdict(TARGET_SECONDS - 1).expect("未达标"));
+    }
+
+    #[test]
+    fn missing_snapshot_fails_gate() {
+        // 只有运行行、没有快照行：求和够也不许过（否则删快照即可绕开取小）。
+        let ledger = "2026-12-17\twav_decode\tGitHub Actions run 1\t999999\t正常\n";
+        let t = totalled(ledger).expect("样例必须可解析");
+        assert!(t.snapshot.is_none());
+        assert_eq!(t.g4, 999_999);
+        assert!(!decide(&t).expect("缺快照不算错误，算未达标"));
     }
 
     #[test]
