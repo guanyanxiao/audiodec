@@ -17,7 +17,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use audiodec_core::{
     probe, AacDecoder, AudioSource, BytesSource, DecodeError, Decoder, DecoderState, FlacDecoder,
@@ -37,93 +37,6 @@ pub const ABI_VERSION: i32 = 1;
 /// `open_memory` 的入参上限：2GiB（C-04）。
 const MAX_MEMORY_BYTES: usize = 2 << 30;
 
-/// 索引扫描的读取限速：每秒最多读这么多字节，超了就让出时间片。
-/// 索引只值"省几次读盘"，没理由占满磁盘带宽。
-const INDEX_READ_BYTES_PER_SEC: u64 = 32 << 20;
-
-/// 索引线程起跑前的让路窗口：切歌后的头一秒留给播放，索引晚点开始毫无损失
-/// （锚点定位已能立刻 seek，索引只值几次读盘）。
-const INDEX_WARMUP: std::time::Duration = std::time::Duration::from_millis(800);
-
-/// 只给索引扫描用的限速源：累计读量与已用时间对账，超速就 sleep 补齐。
-struct PacedSource {
-    inner: FileSource,
-    budget: u64,
-    started: std::time::Instant,
-}
-
-impl PacedSource {
-    fn new(inner: FileSource) -> Self {
-        Self {
-            inner,
-            budget: 0,
-            started: std::time::Instant::now(),
-        }
-    }
-
-    /// 读满 `budget` 字节后，按额定速率补睡差额。
-    fn pace(&self) {
-        let due = std::time::Duration::from_secs_f64(
-            self.budget as f64 / INDEX_READ_BYTES_PER_SEC as f64,
-        );
-        if let Some(slack) = due.checked_sub(self.started.elapsed()) {
-            std::thread::sleep(slack);
-        }
-    }
-}
-
-impl AudioSource for PacedSource {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
-        let n = self.inner.read(buf)?;
-        self.budget = self.budget.saturating_add(n as u64);
-        self.pace();
-        Ok(n)
-    }
-
-    fn seek(&mut self, pos: audiodec_core::SeekFrom) -> Result<u64, SourceError> {
-        self.inner.seek(pos)
-    }
-
-    fn position(&self) -> u64 {
-        self.inner.position()
-    }
-
-    fn len_hint(&self) -> Option<u64> {
-        self.inner.len_hint()
-    }
-
-    fn is_seekable(&self) -> bool {
-        self.inner.is_seekable()
-    }
-
-    fn peek(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
-        self.inner.peek(buf)
-    }
-}
-
-/// 把当前线程优先级降到最低：索引只是"省几次读盘"的加速件，没理由和播放抢 CPU。
-/// 失败不处理——这只是尽力让路。
-#[cfg(windows)]
-fn lower_thread_priority() {
-    // THREAD_PRIORITY_LOWEST = -2（WinBase.h）；只作用于当前线程的伪句柄。
-    extern "system" {
-        fn GetCurrentThread() -> isize;
-        fn SetThreadPriority(handle: isize, priority: i32) -> i32;
-    }
-    // SAFETY: 两个调用都不访问内存，入参是当前线程伪句柄与常量。
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), -2);
-    }
-}
-
-#[cfg(not(windows))]
-fn lower_thread_priority() {}
-
-/// 帧索引点：`(采样号, 相对首帧字节偏移)`。
-type SeekIndexPoints = Vec<(u64, u64)>;
-/// 后台索引线程的投递槽类型。
-type IndexSlot = Arc<Mutex<Option<SeekIndexPoints>>>;
-
 /// 不透明句柄。
 pub struct AudioDecoderContext {
     /// 实际解码器由探测结果决定（WAV / FLAC），对外只暴露 trait 契约。
@@ -134,10 +47,6 @@ pub struct AudioDecoderContext {
     poisoned: bool,
     /// `last_error` 的存储；`CString` 自带结尾 `\0` 且不含内部 `\0`。
     last_error: CString,
-    /// 后台索引线程的投递槽。只有「文件源 + 无内建索引」时存在；
-    /// 线程扫完把点放进来，解码线程在下一次 read/seek 时取走并注入，
-    /// 保证对 decoder 的写入始终只发生在调用方线程上。
-    index_slot: Option<IndexSlot>,
 }
 
 impl AudioDecoderContext {
@@ -147,7 +56,6 @@ impl AudioDecoderContext {
             format_label: error::FORMAT_ABI,
             poisoned: false,
             last_error: CString::new("").unwrap_or_default(),
-            index_slot: None,
         }
     }
 
@@ -166,54 +74,6 @@ impl AudioDecoderContext {
 
     fn clear_error(&mut self) {
         self.last_error = CString::new("").unwrap_or_default();
-    }
-
-    /// 文件没有内建索引时，开一条后台线程顺序扫帧建索引。
-    ///
-    /// 对调用方完全透明：不新增 ABI、不需要额外调用；扫描失败或文件自带 SEEKTABLE 时静默跳过。
-    fn start_index_build(&mut self, path: &str) {
-        if self.format_label != Format::Flac.as_str() || self.decoder.has_seek_index() {
-            return;
-        }
-        let slot: IndexSlot = Arc::new(Mutex::new(None));
-        let sink = Arc::clone(&slot);
-        let path = path.to_owned();
-        self.index_slot = Some(slot);
-        // 独立文件句柄 + 独立解码器实例：不碰正在播放的 ctx，符合「同一 ctx 禁止并发」。
-        std::thread::spawn(move || {
-            // 先让路，再降优先级，最后才扫。
-            std::thread::sleep(INDEX_WARMUP);
-            lower_thread_priority();
-            let Ok(src) = FileSource::open(&path) else {
-                return;
-            };
-            let mut scanner = FlacDecoder::new();
-            if scanner.open(Box::new(PacedSource::new(src))).is_err() {
-                return;
-            }
-            let Ok(points) = scanner.build_seek_index() else {
-                return;
-            };
-            if let Ok(mut guard) = sink.lock() {
-                *guard = Some(points);
-            }
-        });
-    }
-
-    /// 把后台线程产出的索引注入解码器；只注入一次。
-    fn apply_index(&mut self) {
-        let Some(slot) = self.index_slot.as_ref() else {
-            return;
-        };
-        let Ok(mut guard) = slot.lock() else {
-            return;
-        };
-        let Some(points) = guard.take() else {
-            return;
-        };
-        drop(guard);
-        self.decoder.set_seek_index(&points);
-        self.index_slot = None;
     }
 
     /// 以当前格式名落一条错误串并返回给定错误码。
@@ -378,13 +238,7 @@ pub extern "C" fn audio_decoder_open_file(
             return c.flag("open", error::reason::INVALID_ARG, INVALID_ARG);
         };
         match FileSource::open(path) {
-            Ok(src) => {
-                let code = c.open_with(src);
-                if code == OK {
-                    c.start_index_build(path);
-                }
-                code
-            }
+            Ok(src) => c.open_with(src),
             Err(err) => {
                 let (code, reason) = error::map_decode(DecodeError::from_source(err));
                 c.flag("open", reason, code)
@@ -439,7 +293,6 @@ pub extern "C" fn audio_decoder_open_stream(
 pub extern "C" fn audio_decoder_close(ctx: *mut AudioDecoderContext) -> i32 {
     guard!(ctx, c => {
         c.poisoned = false;
-        c.index_slot = None;
         match c.decoder.close() {
             Ok(()) => {
                 c.clear_error();
@@ -469,7 +322,6 @@ where
         if !c.is_open() {
             return c.flag("read", error::reason::NOT_OPEN, NOT_OPEN);
         }
-        c.apply_index();
         if capacity == 0 {
             // 0 容量既不是 EOF 也不是越界，按参数非法拒绝（02 4.3）。
             return c.flag("read", error::reason::BUFFER_TOO_SMALL, INVALID_ARG);
@@ -556,7 +408,6 @@ pub extern "C" fn audio_decoder_seek(
         if !c.is_open() {
             return c.flag("seek", error::reason::NOT_OPEN, NOT_OPEN);
         }
-        c.apply_index();
         match c.decoder.seek(frame) {
             Ok(actual) => {
                 // SAFETY: actual_frame 非空且可写。
@@ -585,7 +436,6 @@ pub extern "C" fn audio_decoder_get_position(
         if !c.is_open() {
             return c.flag("read", error::reason::NOT_OPEN, NOT_OPEN);
         }
-        c.apply_index();
         // SAFETY: frame 非空且可写。
         unsafe { *frame = c.decoder.get_position() };
         OK
@@ -606,7 +456,6 @@ pub extern "C" fn audio_decoder_get_total_frames(
         if !c.is_open() {
             return c.flag("read", error::reason::NOT_OPEN, NOT_OPEN);
         }
-        c.apply_index();
         let total = c.decoder.get_total_frames();
         // SAFETY: 两个出参均非空且可写。
         unsafe {
@@ -641,7 +490,6 @@ pub extern "C" fn audio_decoder_get_pcm_format(
         if !c.is_open() {
             return c.flag("read", error::reason::NOT_OPEN, NOT_OPEN);
         }
-        c.apply_index();
         let fmt = c.decoder.get_pcm_format();
         // SAFETY: 六个出参均非空且可写。
         unsafe {
