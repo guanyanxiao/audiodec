@@ -2,6 +2,7 @@ name: fuzz
 
 # M1 出口：wav_decode ≥1 CPU 小时；M2 出口：flac_decode ≥24 CPU 小时；M3 出口：mp3_decode ≥12 CPU 小时；
 # M3.5 出口：aac_decode 12 CPU 小时；G4 的差额在 M4 补跑（00 第五编、04 第八编、09 C-28）。
+# decode_probe：探测 + 全链路（03 第八编 8.1），种子在 fuzz/seeds/probe/。
 # 本机（Windows GNU）无法链接 libFuzzer，故由 Linux nightly 承担；夜间跑 + 手动触发。
 on:
   schedule:
@@ -48,6 +49,30 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts/
           if-no-files-found: ignore
+  decode_probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run decode_probe
+        run: |
+          SECS="${{ github.event.inputs.seconds }}"
+          SECS="${SECS:-3600}"
+          cd fuzz
+          mkdir -p corpus/decode_probe
+          cp -n seeds/probe/* corpus/decode_probe/
+          cargo fuzz run decode_probe -- -max_total_time="$SECS" -timeout=30 -rss_limit_mb=1024 -print_final_stats=1
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
   flac_decode:
     needs: plan
     runs-on: ubuntu-latest

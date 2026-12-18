@@ -523,3 +523,52 @@ fn garbage_keeps_total_unknown_and_position_untouched() {
     assert_eq!(got.len(), all.len(), "{name} 插垃圾不应丢帧");
     assert_eq!(d.get_total_frames(), None, "{name} 解码后仍未知");
 }
+
+/// 09 C-30/07：同一码流内采样率或声道数变化是坏流，必须按 `InvalidData` 拒绝。
+///
+/// 回归自 fuzz：此前 `decode_attempt` 会把 `pcm_fmt` 更新成后一帧的头，
+/// 而 `pcm` 仍按首帧尺寸分配，`seek` 据此算出越界偏移并返回 `Internal`
+/// （把输入问题报成内部错误，等于把"恶意输入能触发 Internal"写进 ABI 契约）。
+#[test]
+fn mixed_stream_headers_rejected_and_seek_stays_classified() {
+    let data = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/mp3/mixed_header_sr_ch.mp3"
+    ))
+    .expect("回归样本必须存在");
+    let mut d = open_mp3(&data);
+    let total = d.get_total_frames();
+    let mut buf = vec![0.0f32; 4096];
+    let mut err = None;
+    for _ in 0..64 {
+        match d.read_f32(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    // 两种收尾都合法：重同步在 64 KiB 内找不到自洽帧就按流结束（09 C-31），
+    // 或者连续失败到上限报 `InvalidData`；不许是 `Internal`，更不许 panic。
+    match err {
+        None | Some(DecodeError::InvalidData) => {}
+        Some(e) => panic!("坏流只许按流结束或 InvalidData 收尾，收到 {e:?}"),
+    }
+
+    // seek 在坏流上只许"钳到末尾"或返回可分类错误，不许 Internal/panic。
+    let mut d = open_mp3(&data);
+    for target in [u64::MAX / 2, total.unwrap_or(1).saturating_sub(1), 0, 1] {
+        match d.seek(target) {
+            Ok(_) => {}
+            Err(e) => assert!(
+                matches!(
+                    e,
+                    DecodeError::InvalidData | DecodeError::Unsupported | DecodeError::NotOpen
+                ),
+                "seek 返回了不该出现的错误: {e:?}"
+            ),
+        }
+    }
+}

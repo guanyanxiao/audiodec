@@ -384,6 +384,16 @@ impl Mp3Decoder {
         }
 
         let nch = hdr.channels();
+        // 07：同一码流内版本/采样率/声道数必须恒定。变了就是坏流：`pcm` 按首帧
+        // 尺寸分配，带着旧缓冲继续解会让 `pcm` 与 `pcm_fmt` 脱节——`seek` 会据此
+        // 算出越界偏移（最外层表现为 `Internal`，而这不是内部错误，是输入坏了）。
+        if self.pcm_fmt.channels != 0
+            && (hdr.sample_rate != self.pcm_fmt.sample_rate
+                || nch != usize::from(self.pcm_fmt.channels)
+                || self.pcm.len() != hdr.samples_per_frame * nch)
+        {
+            return Err(DecodeError::InvalidData);
+        }
         let payload_start = hdr.header_and_crc();
         let payload = self
             .frame_buf

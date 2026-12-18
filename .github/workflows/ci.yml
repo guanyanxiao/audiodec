@@ -101,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [wav_decode, flac_decode, mp3_decode, aac_decode]
+        target: [wav_decode, flac_decode, mp3_decode, aac_decode, decode_probe]
     env:
       # fuzz 依赖 nightly 的 sanitizer；覆盖仓库里钉的 stable 版本。
       RUSTUP_TOOLCHAIN: nightly

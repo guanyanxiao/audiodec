@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.27
+**版本**：v1.28
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -730,6 +730,15 @@
 - 定向 fuzz（2026-12-18）：自造 39 份靶向语料（帧头前后插随机/零/伪造同步字垃圾、帧内截断、400 组 `0xFFFB` 串、尾部 16 KiB / 64 KiB 零区、去 ID3 前导），`mp3_decode` 跑 601 s / 68,747 次执行，零 crash、零超时（`-timeout=10`）、零 artifact。长跑打不到错误路径，必须靠这种靶向语料才压到滑窗与 64 KiB 边界。
 - 关联：05 T23/T96、09 C-37/C-38、`audiodec-core/tests/mp3.rs` 的 `decoder_resyncs_after_garbage_between_frames`、`decoder_stops_after_unrecoverable_garbage`、`garbage_keeps_total_unknown_and_position_untouched`（无索引恒 `None`、扫描不推 position）；`fuzz/fuzz_budget.tsv` 2026-12-18 行。
 
+### T99 新建 `decode_probe` 当场抓到的混流：MP3 码流内换采样率/声道 → `seek` 报 `Internal` `[V]`
+
+- 现象：按 03 8.1 补 `decode_probe`（探测 + 全链路）后首次 120 s 跑就出 crash，最小样本 3099 B：`probe = Ok(Mp3)`、`open` 成功、`total_frames = Some(9216)`，`seek(u64::MAX/2)` 钳到 9216，紧接着 `seek(9215)` 返回 `DecodeError::Internal`。也就是说**恶意输入能让 ABI 层报内部错误**，这比"解错了"严重——内部错误意味着"库自己有 bug"，而这里是输入坏。
+- 成因：样本前 9 帧是 MPEG-2.5 / 8 kHz / 单声道（`samples_per_frame = 576`），第 10 帧起混进 MPEG-2 / 22.05 kHz / 立体声。`decode_attempt` 每帧把 `self.hdr` 与 `pcm_fmt` 更新成当前帧的头，但 `pcm` 仍是 `open()` 时按首帧尺寸 `576 × 1` 分配的；`seek` 用新的 `samples_per_frame × channels` 算 `in_frame × nch`，得到 1150 > 576，走到"偏移越界"分支并判定为 `Internal`。同一脱节还会让 `decode_attempt` 里 `pcm.get_mut(off..off+need)` 悄悄不写（解成功但没输出）。
+- 处置：`decode_attempt` 在解析出帧头后加码流一致性检查——已开流时若 `sample_rate`、声道数或 `samples_per_frame × nch` 与既有 `pcm`/`pcm_fmt` 不符，直接 `InvalidData`（07：同一码流内这些字段恒定）。混进来的怪帧于是走正常坏帧路径：重同步 → 64 KiB 内找不到自洽帧按流结束，或连续失败到上限报 `InvalidData`，两者都是可分类结果。
+- 必守：**"缓冲尺寸"与"当前帧声明的格式"必须由同一处事实决定**。任何"每帧更新元信息、缓冲只在 open 分配"的设计都要显式拒绝元信息变化，否则 `Internal` 或静默丢输出；坏输入的出口只能是可分类错误。
+- 回归：`audiodec-core/tests/mp3.rs::mixed_stream_headers_rejected_and_seek_stays_classified`（样本 `audiodec-core/tests/data/mp3/mixed_header_sr_ch.mp3`，同时进 `fuzz/seeds/{mp3_decode,probe}/`）；修复后 `decode_probe` 再跑 181 s / 27,253 次执行，零 crash、零 artifact，新增覆盖 712 units。
+- 关联：03 第八编 8.1、07 第四编、09 C-31、`fuzz/fuzz_targets/decode_probe.rs`、`audiodec-core/src/decoders/mp3.rs` 的 `decode_attempt`/`seek`。
+
 ### T98 AAC 热路径每帧分配：解析级 `Vec` 重建 + 元素槽懒增长 `[V]`
 
 - 现象：G5 的计数分配器用例（`audiodec-ffi/tests/memory_budget.rs`）第一次跑就把 AAC 照出来——`read_f32` 期间每帧都在分配，8 次读取累计 66 次；wav/flac/mp3 同时是 0。03 第三编 3.1 明确 `read_*` 零分配，属真缺陷，不是测量噪声。
@@ -771,6 +780,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.28 | 2026-12-18 | T99（新增） | 新建 `decode_probe` 首跑抓到混流：MP3 码流内换采样率/声道导致 `seek` 返回 `Internal`；改为 `InvalidData` + 码流一致性检查 | 回归 `mixed_stream_headers_rejected_and_seek_stays_classified` |
 | v1.27 | 2026-12-18 | T98（新增） | AAC 热路径每帧分配（解析级 Vec + 元素槽懒增长）被 G5 计数分配器用例揪出，66→0；同步修 ics/frame | `audiodec-ffi/tests/memory_budget.rs` 实测 |
 | v1.26 | 2026-12-18 | T93（修订） | ADIF 从「未接、语义待核定」改为「明确拒绝」，落点 09 C-40（FFmpeg 全系列无 ADIF 容器、ISO 原文未取得，按 C-33 属无法核定；解除条件已写死） | 项目所有者 2026-12-18 签字 C-40 |
 | v1.25 | 2026-12-18 | 第十编（新增 T97） | T97：MP3 重同步落地时的两个坑——块读吞掉同步字之后的字节、重同步清空 `pcm` 导致全程零输出（`restart_at` 同病）；记实测与三条必守 | 插入垃圾与 64 KiB 纯零垃圾两个回归用例 |

@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍）→ IMDCT（快速算法，对定义式误差 <2e-4 通过）→ 加窗与重叠相加（TDAC 还原最坏 2.7e-7）→ 整帧组装与 PCM 输出（含强度立体声）：5 份真实样本对拍总 SNR 135.3–136.0 dB、最大绝对差 5.96e-8。CI 双门禁（侧信息快照零容差 + 自建 ffmpeg 参考的 PCM 容差）与 `aac_decode` fuzz target（含单帧 100 ms 挂起检测）已上线；ADTS 对前导垃圾按 09 C-30 第 10 项处理（64 KiB 内扫描首个自洽头，跳过量上报）。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
+当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍）→ IMDCT（快速算法，对定义式误差 <2e-4 通过）→ 加窗与重叠相加（TDAC 还原最坏 2.7e-7）→ 整帧组装与 PCM 输出（含强度立体声）：5 份真实样本对拍总 SNR 135.3–136.0 dB、最大绝对差 5.96e-8。CI 双门禁（侧信息快照零容差 + 自建 ffmpeg 参考的 PCM 容差）与 `aac_decode` fuzz target（含单帧 100 ms 挂起检测）已上线；探测 + 全链路 target `decode_probe` 亦已接入（03 第八编 8.1）；ADTS 对前导垃圾按 09 C-30 第 10 项处理（64 KiB 内扫描首个自洽头，跳过量上报）。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
 
 FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **bit-exact**：36 个码流 × 逐字节比对 **36/36 全等**。覆盖 8/16/24 bit、1/2/6 声道、`-0`/`-5`/`-8 -e -p -l 12` 三档、blocksize 16 与 4608、带与不带 SEEKTABLE、静音/满量程交替/低幅 16 bit/白噪/正弦。
@@ -33,7 +33,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **WAV 的 `data` 长度超标按文件尾钳制**：流式（`0xFFFFFFFF`）或中断录音的 `data` 长度大于实际字节时，读到文件尾为止、`total_frames` 报实际帧数（09 C-36）；`fmt ` 等结构块仍按 T17 严判。
 - **构建基线 rustc 1.88**：`Cargo.toml` 声明 `rust-version = "1.88"`（1.87 因 `slice_as_chunks` 未稳定失败，1.88 全 workspace 实测通过）。
 - **FLAC 20 bit 暂无参考对拍样本**：本机可用的 `flac 1.3.3` 不接受 `--bps=20`，该位深目前由单测覆盖（样本在内部一律左对齐到 32 bit），待 `flac 1.4+` 环境补逐字节对拍。
-- **FLAC fuzz 预算**：M2 出口要求 24 CPU 小时，当前 **100829s**（已满足），逐次记录见 `fuzz/fuzz_budget.tsv`；全项目 G4 累计 262917s / 259200s（101.4%，第三批已入账）。
+- **FLAC fuzz 预算**：M2 出口要求 24 CPU 小时，当前 **100829s**（已满足），逐次记录见 `fuzz/fuzz_budget.tsv`；全项目 G4 累计 414159s / 259200s（159.8%，两轮完整夜跑已补记）。
 - **不提供一次性解完全曲的接口**：请用循环 `read_*` + 固定缓冲。
 
 ## 集成约束
