@@ -98,6 +98,220 @@ fn crc16(bytes: &[u8]) -> u16 {
     crc
 }
 
+/// 锚点定位的读窗口：够装下 2–3 帧（192 kHz 立体声约 0.6 秒音频）。
+const ANCHOR_WINDOW: usize = 256 << 10;
+/// 锚点定位最多校准几轮（割线法）。
+const ANCHOR_ROUNDS: usize = 4;
+/// 一次探测的结果：窗口内 `≤ target` 的最近锚点、`> target` 的最近锚点。
+type ProbeHit = (Option<(u64, u64)>, Option<(u64, u64)>);
+
+/// 字节级解析出来的帧头，只用于定位，不参与解码。
+struct RawHeader {
+    /// 帧头总字节数（含 CRC-8）。
+    len: usize,
+    /// 本帧声明的块大小。
+    blocksize: u64,
+    /// 帧号（固定块大小）或绝对采样号（可变块大小）。
+    number: u64,
+    /// 帧号字段是不是绝对采样号。
+    variable: bool,
+}
+
+impl RawHeader {
+    /// 本帧起始采样号。
+    ///
+    /// 固定块大小流的帧号是“第几帧”，要乘块大小；乘数取 STREAMINFO 的 `max_block`，
+    /// 不取本帧声明的 blocksize——末帧块大小会变小，用它会把采样号算小。
+    fn sample(&self, info: &StreamInfo) -> u64 {
+        if self.variable {
+            self.number
+        } else {
+            self.number.saturating_mul(u64::from(info.max_block))
+        }
+    }
+}
+
+/// 只解析帧头：sync + 字段 + 编码的帧号 + CRC-8，且全部与 STREAMINFO 一致才认。
+fn parse_raw_header(data: &[u8], info: &StreamInfo) -> Option<RawHeader> {
+    if data.len() < 6 || *data.first()? != 0xFF || *data.get(1)? & 0xFE != 0xF8 {
+        return None;
+    }
+    let variable = *data.get(1)? & 1 == 1;
+    let bs_code = *data.get(2)? >> 4;
+    let sr_code = *data.get(2)? & 0x0F;
+    let ch_code = *data.get(3)? >> 4;
+    let bps_code = (*data.get(3)? >> 1) & 0x07;
+    if *data.get(3)? & 1 != 0 {
+        return None;
+    }
+
+    // 帧号 / 采样号：UTF-8 变长编码。
+    let mut i = 4usize;
+    let first = *data.get(i)?;
+    i += 1;
+    let extra = match first {
+        0x00..=0x7F => 0usize,
+        0xC0..=0xDF => 1,
+        0xE0..=0xEF => 2,
+        0xF0..=0xF7 => 3,
+        0xF8..=0xFB => 4,
+        0xFC..=0xFD => 5,
+        0xFE => 6,
+        _ => return None,
+    };
+    let mask = [0x7Fu8, 0x1F, 0x0F, 0x07, 0x03, 0x01, 0x00]
+        .get(extra)
+        .copied()?;
+    let mut number = u64::from(first & mask);
+    for _ in 0..extra {
+        let b = *data.get(i)?;
+        if b & 0xC0 != 0x80 {
+            return None;
+        }
+        number = (number << 6) | u64::from(b & 0x3F);
+        i += 1;
+    }
+
+    let blocksize = match bs_code {
+        0 => return None,
+        1 => 192u64,
+        2..=5 => 576u64 << (bs_code - 2),
+        6 => {
+            let b = *data.get(i)?;
+            i += 1;
+            u64::from(b) + 1
+        }
+        7 => {
+            let b = data.get(i..i + 2)?;
+            i += 2;
+            u64::from(u16::from_be_bytes([*b.first()?, *b.get(1)?])) + 1
+        }
+        _ => 256u64 << (bs_code - 8),
+    };
+
+    let sample_rate = match sr_code {
+        0 => info.sample_rate,
+        1 => 88_200,
+        2 => 176_400,
+        3 => 192_000,
+        4 => 8_000,
+        5 => 16_000,
+        6 => 22_050,
+        7 => 24_000,
+        8 => 32_000,
+        9 => 44_100,
+        10 => 48_000,
+        11 => 96_000,
+        12 => {
+            let b = *data.get(i)?;
+            i += 1;
+            u32::from(b) * 1_000
+        }
+        13 => {
+            let b = data.get(i..i + 2)?;
+            i += 2;
+            u32::from(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+        }
+        14 => {
+            let b = data.get(i..i + 2)?;
+            i += 2;
+            u32::from(u16::from_be_bytes([*b.first()?, *b.get(1)?])) * 10
+        }
+        _ => return None,
+    };
+    // T20：帧头采样率必须与 STREAMINFO 相同。
+    if sample_rate != info.sample_rate {
+        return None;
+    }
+
+    let bits = match bps_code {
+        0 => info.bits,
+        1 => 8,
+        2 => 12,
+        3 => return None,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        _ => 32,
+    };
+    // T21：帧头位深必须与 STREAMINFO 相同。
+    if bits != info.bits {
+        return None;
+    }
+
+    let channels = match ch_code {
+        0..=7 => ch_code + 1,
+        8..=10 => 2,
+        _ => return None,
+    };
+    if channels != info.channels {
+        return None;
+    }
+
+    // 帧头 CRC-8：覆盖同步码到 CRC 前一字节（T31）。
+    let want = *data.get(i)?;
+    if crc8(data.get(..i)?) != want {
+        return None;
+    }
+    Some(RawHeader {
+        len: i + 1,
+        blocksize,
+        number,
+        variable,
+    })
+}
+
+/// 用已有锚点插值出 `target` 对应的字节偏移；锚点不足两个时先用整文件比例估。
+fn interpolate_offset(anchors: &[(u64, u64)], target: u64, total: u64, audio_len: u64) -> u64 {
+    let last = audio_len.saturating_sub(1);
+    if anchors.len() < 2 {
+        if total == 0 {
+            return 0;
+        }
+        return audio_len
+            .saturating_mul(target)
+            .saturating_div(total)
+            .min(last);
+    }
+
+    let mut lower = (0u64, 0u64);
+    let mut upper: Option<(u64, u64)> = None;
+    for &(sample, offset) in anchors {
+        if sample <= target {
+            lower = (sample, offset);
+        } else {
+            upper = Some((sample, offset));
+            break;
+        }
+    }
+
+    let guess = match upper {
+        Some((s1, o1)) => {
+            let span = s1.saturating_sub(lower.0);
+            let num = o1.saturating_sub(lower.1).saturating_mul(target - lower.0);
+            match num.checked_div(span) {
+                Some(step) => lower.1.saturating_add(step),
+                None => lower.1,
+            }
+        }
+        // 目标在所有锚点之后：用最后两点的斜率外推。
+        None => {
+            let n = anchors.len();
+            let (s0, o0) = anchors.get(n - 2).copied().unwrap_or((0, 0));
+            let (s1, o1) = anchors.get(n - 1).copied().unwrap_or((0, 0));
+            let span = s1.saturating_sub(s0);
+            let num = o1
+                .saturating_sub(o0)
+                .saturating_mul(target.saturating_sub(s1));
+            match num.checked_div(span) {
+                Some(step) => o1.saturating_add(step),
+                None => o1,
+            }
+        }
+    };
+    guess.min(last)
+}
+
 /// STREAMINFO 的必要字段（其余字段仅用于校验，不落库）。
 #[derive(Clone, Copy)]
 struct StreamInfo {
@@ -1102,6 +1316,170 @@ impl FlacDecoder {
             self.seektable.get(lo - 1).copied()
         }
     }
+
+    /// 把读游标移到 `(sample, offset)` 那一帧，并清空全部残留状态（T3）。
+    fn goto_frame(&mut self, sample: u64, offset: u64) -> Result<(), DecodeError> {
+        let abs = self
+            .audio_offset
+            .checked_add(offset)
+            .ok_or(DecodeError::InvalidArg)?;
+        self.src
+            .as_mut()
+            .ok_or(DecodeError::Internal)?
+            .seek(SeekFrom::Start(abs))
+            .map_err(DecodeError::from_source)?;
+        if let Some(buf) = self.buf.as_mut() {
+            buf.reset();
+        }
+        self.pos = sample;
+        self.block_start = sample;
+        self.block_frames = 0;
+        self.cursor = 0;
+        Ok(())
+    }
+
+    /// 从当前位置往前解到 `target`，返回实际落点。
+    fn advance_to(&mut self, target: u64) -> Result<u64, DecodeError> {
+        while self.pos < target {
+            if !self.load_block()? {
+                break;
+            }
+            let next = self.block_start + self.block_frames as u64;
+            if target < next {
+                self.cursor = usize::try_from(target - self.block_start)
+                    .map_err(|_| DecodeError::Internal)?;
+                self.pos = target;
+                break;
+            }
+            self.block_frames = 0;
+            self.cursor = 0;
+            self.pos = next;
+        }
+        Ok(self.pos)
+    }
+
+    /// 在 `guess` 前后读一段窗口，返回窗口内可信帧头里
+    /// “起始采样号 ≤ target 的最大者”与“> target 的最小者”。
+    ///
+    /// 可信 = 帧头自洽（sync / CRC-8 / 位深 / 采样率 / 声道与 STREAMINFO 一致）
+    /// 且紧邻的下一帧帧号连续——单靠 CRC-8 不够，这条才把伪同步压到可忽略。
+    fn probe_anchor(&mut self, guess: u64, audio_len: u64, target: u64) -> Option<ProbeHit> {
+        // 往回退半窗再读：否则猜点刚好落在帧中间时，窗口里全是“猜点之后”的帧，
+        // 找不到 start ≤ target 的那一帧，白白多跑几轮。
+        let start = guess.saturating_sub((ANCHOR_WINDOW / 2) as u64);
+        if start >= audio_len {
+            return None;
+        }
+        let want = core::cmp::min(ANCHOR_WINDOW as u64, audio_len - start) as usize;
+        let mut window: Vec<u8> = Vec::new();
+        window.try_reserve_exact(want).ok()?;
+        window.resize(want, 0);
+        let abs = self.audio_offset.checked_add(start)?;
+        let src = self.src.as_mut()?;
+        src.seek(SeekFrom::Start(abs)).ok()?;
+        let mut filled = 0usize;
+        while filled < want {
+            let n = src.read(window.get_mut(filled..)?).ok()?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        window.truncate(filled);
+
+        let info = self.info;
+        let mut below: Option<(u64, u64)> = None;
+        let mut above: Option<(u64, u64)> = None;
+        let mut i = 0usize;
+        while i + 6 <= window.len() {
+            let Some(h) = parse_raw_header(window.get(i..)?, &info) else {
+                i += 1;
+                continue;
+            };
+            let sample = h.sample(&info);
+            let mut j = i + h.len;
+            let mut neighbour_ok = false;
+            while j + 6 <= window.len() {
+                if let Some(next) = parse_raw_header(window.get(j..)?, &info) {
+                    neighbour_ok = next.sample(&info) == sample.saturating_add(h.blocksize);
+                    break;
+                }
+                j += 1;
+            }
+            if neighbour_ok {
+                let found = (sample, start + i as u64);
+                if sample <= target {
+                    if below.map(|b| found.0 > b.0).unwrap_or(true) {
+                        below = Some(found);
+                    }
+                } else if above.map(|a| found.0 < a.0).unwrap_or(true) {
+                    above = Some(found);
+                }
+            }
+            i += 1;
+        }
+        Some((below, above))
+    }
+
+    /// 锚点定位：不解码，靠帧号把“猜的位置”校准成精确采样号，最多 `ANCHOR_ROUNDS` 轮。
+    ///
+    /// 只决定“从哪一帧开始解”，最终落点仍由 [`Self::advance_to`] 给出，
+    /// 因此这条路径不会带来位置误差，只影响等待时长；即使校准不理想，
+    /// 返回的也是 `≤ target` 的最近锚点，最坏等于原来的线性解码，不会更差。
+    fn anchor_seek(&mut self, target: u64) -> Option<(u64, u64)> {
+        let info = self.info;
+        if info.total == 0 {
+            return None;
+        }
+        let file_len = self.src.as_ref()?.len_hint()?;
+        let audio_len = file_len.checked_sub(self.audio_offset)?;
+        if audio_len == 0 {
+            return None;
+        }
+
+        // 端点：首帧 + 已有索引点（索引点是解码计数得来的，绝对可信），供插值使用。
+        let mut anchors: Vec<(u64, u64)> = Vec::new();
+        anchors.try_reserve(self.seektable.len() + 4).ok()?;
+        anchors.push((0, 0));
+        anchors.extend(self.seektable.iter().map(|p| (p.sample, p.offset)));
+        anchors.sort_unstable_by_key(|p| p.0);
+        anchors.dedup_by_key(|p| p.0);
+
+        let near = 2 * u64::from(info.max_block);
+        let mut best: Option<(u64, u64)> = None;
+        let mut last_guess = u64::MAX;
+        for _ in 0..ANCHOR_ROUNDS {
+            let guess = interpolate_offset(&anchors, target, info.total, audio_len);
+            if guess == last_guess {
+                break;
+            }
+            last_guess = guess;
+            let Some((below, above)) = self.probe_anchor(guess, audio_len, target) else {
+                break;
+            };
+            let mut progressed = false;
+            if let Some(b) = below {
+                if best.map(|x| b.0 > x.0).unwrap_or(true) {
+                    best = Some(b);
+                }
+                anchors.push(b);
+                progressed = true;
+                if target.saturating_sub(b.0) <= near {
+                    return Some(b);
+                }
+            }
+            if let Some(a) = above {
+                anchors.push(a);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+            anchors.sort_unstable_by_key(|p| p.0);
+            anchors.dedup_by_key(|p| p.0);
+        }
+        best
+    }
 }
 
 impl Decoder for FlacDecoder {
@@ -1168,42 +1546,23 @@ impl Decoder for FlacDecoder {
             return Ok(target);
         }
 
-        let (start_sample, offset) = match self.pick_seekpoint(target) {
-            Some(p) => (p.sample, p.offset),
-            None => (0, 0),
-        };
-        let abs = self
-            .audio_offset
-            .checked_add(offset)
-            .ok_or(DecodeError::InvalidArg)?;
-        let src = self.src.as_mut().ok_or(DecodeError::Internal)?;
-        src.seek(SeekFrom::Start(abs))
-            .map_err(DecodeError::from_source)?;
-        // seek 后必须清空全部残留状态（T3）。
-        if let Some(buf) = self.buf.as_mut() {
-            buf.reset();
+        // 定位优先级（包含关系，谁更“大”听谁的）：
+        // 文件 SEEKTABLE / 自建索引点 > 帧头锚点 > 从首帧线性解码。
+        if let Some(p) = self.pick_seekpoint(target) {
+            self.goto_frame(p.sample, p.offset)?;
+            return self.advance_to(target);
         }
-        self.pos = start_sample;
-        self.block_start = start_sample;
-        self.block_frames = 0;
-        self.cursor = 0;
-
-        while self.pos < target {
-            if !self.load_block()? {
-                break;
+        if let Some((sample, offset)) = self.anchor_seek(target) {
+            self.goto_frame(sample, offset)?;
+            match self.advance_to(target) {
+                Ok(pos) => return Ok(pos),
+                // 锚点只是“猜”出来的：这一帧解不动就退回线性，绝不把错位置交出去。
+                Err(DecodeError::InvalidData) => {}
+                Err(err) => return Err(err),
             }
-            let next = self.block_start + self.block_frames as u64;
-            if target < next {
-                self.cursor = usize::try_from(target - self.block_start)
-                    .map_err(|_| DecodeError::Internal)?;
-                self.pos = target;
-                break;
-            }
-            self.block_frames = 0;
-            self.cursor = 0;
-            self.pos = next;
         }
-        Ok(self.pos)
+        self.goto_frame(0, 0)?;
+        self.advance_to(target)
     }
 
     fn get_position(&self) -> u64 {
