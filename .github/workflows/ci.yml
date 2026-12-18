@@ -44,6 +44,20 @@ jobs:
           targets: thumbv7em-none-eabihf
       - run: cargo build -p audiodec-core --target thumbv7em-none-eabihf
 
+  # docs/00 第二编 G2、docs/03 第八编：nm 导出符号 ↔ include/audio_decoder.h 双向比对
+  # 只比对 audio_decoder_ 命名空间（可排除 .cargo/build script/运行时符号），
+  # 差异逐符号给出「头文件声明/缺失 × nm 有/无」四态。
+  abi-check:
+    name: abi-check (G2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: abi-check
+        run: cargo run -q -p xtask -- abi-check
+
   # docs/09 C-27：MP3 默认 bit-exact，零容差。样本与基线清单在 fuzz/seeds/mp3_decode/
   mp3-bitexact:
     name: mp3 bit-exact (C-27)

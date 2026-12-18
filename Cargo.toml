@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["audiodec-core", "audiodec-io", "audiodec-ffi", "audiodec"]
+members = ["audiodec-core", "audiodec-io", "audiodec-ffi", "audiodec", "xtask"]
 # cargo-fuzz 目标必须脱离 workspace（依赖 libfuzzer-sys 的 nightly 工具链）。
 exclude = ["fuzz"]
 
