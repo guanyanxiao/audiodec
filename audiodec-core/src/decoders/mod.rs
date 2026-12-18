@@ -6,6 +6,7 @@ pub mod mp3;
 pub mod wav;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::error::DecodeError;
 use crate::format::{DecoderState, PcmFormat};
@@ -31,6 +32,21 @@ pub trait Decoder {
     fn get_total_frames(&self) -> Option<u64>;
     /// 源原生格式；未打开时为 [`PcmFormat::EMPTY`]。
     fn get_pcm_format(&self) -> PcmFormat;
+    /// 顺序走一遍码流，产出 `(采样号, 相对首帧的字节偏移)` 索引点，供没有内建索引的
+    /// 文件（无 SEEKTABLE 的 FLAC）加速 `seek`。默认不支持，返回 `Unsupported`。
+    ///
+    /// 调用方**必须用独立实例**执行：本方法会把该实例跑到 EOF。
+    fn build_seek_index(&mut self) -> Result<Vec<(u64, u64)>, DecodeError> {
+        Err(DecodeError::Unsupported)
+    }
+    /// 注入外部索引点；默认忽略。实现须保证 `seek` 优先使用它们。
+    fn set_seek_index(&mut self, points: &[(u64, u64)]) {
+        let _ = points;
+    }
+    /// 文件是否已自带索引（FLAC 的 SEEKTABLE 等）。`true` 时调用方不必再扫一遍。
+    fn has_seek_index(&self) -> bool {
+        false
+    }
     /// 当前状态。
     fn get_state(&self) -> DecoderState;
     /// 关闭并释放缓冲；幂等。

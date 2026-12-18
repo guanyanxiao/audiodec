@@ -987,6 +987,14 @@ impl FlacDecoder {
     }
 
     /// 解出下一块；`false` 表示流已结束。
+    /// 当前读游标相对首帧的字节偏移（扣除 `FrameBuf` 的预读）。
+    fn frame_offset(&self) -> Result<u64, DecodeError> {
+        let src = self.src.as_ref().ok_or(DecodeError::Internal)?;
+        let buf = self.buf.as_ref().ok_or(DecodeError::Internal)?;
+        let absolute = src.position().saturating_sub(buf.available() as u64);
+        Ok(absolute.saturating_sub(self.audio_offset))
+    }
+
     fn load_block(&mut self) -> Result<bool, DecodeError> {
         let mut dropped = 0u32;
         let mut resync = 0u32;
@@ -1212,6 +1220,80 @@ impl Decoder for FlacDecoder {
 
     fn get_pcm_format(&self) -> PcmFormat {
         self.fmt
+    }
+
+    fn build_seek_index(&mut self) -> Result<Vec<(u64, u64)>, DecodeError> {
+        self.ensure_open()?;
+        let seekable = self
+            .src
+            .as_ref()
+            .ok_or(DecodeError::Internal)?
+            .is_seekable();
+        if !seekable {
+            return Err(DecodeError::Unsupported);
+        }
+
+        // 回到第一个帧并清空已解码状态；本方法只在独立实例上跑，不会影响正在播放的实例。
+        let audio_offset = self.audio_offset;
+        let src = self.src.as_mut().ok_or(DecodeError::Internal)?;
+        src.seek(SeekFrom::Start(audio_offset))
+            .map_err(DecodeError::from_source)?;
+        self.buf
+            .as_mut()
+            .ok_or(DecodeError::Internal)?
+            .reset();
+        self.pos = 0;
+        self.block_start = 0;
+        self.block_frames = 0;
+        self.cursor = 0;
+
+        let mut points: Vec<(u64, u64)> = Vec::new();
+        let mut resync = 0u32;
+        loop {
+            let offset = self.frame_offset()?;
+            match self.decode_frame() {
+                Ok(FrameOutcome::Frame { blocksize }) => {
+                    if points.try_reserve(1).is_err() {
+                        return Err(DecodeError::OutOfMemory);
+                    }
+                    points.push((self.pos, offset));
+                    self.pos = self.pos.saturating_add(blocksize as u64);
+                }
+                // 帧尾 CRC 不匹配：该帧 PCM 已被丢弃，采样号不前进，索引里也不该有它。
+                Ok(FrameOutcome::Dropped) => {}
+                Ok(FrameOutcome::Eof) => break,
+                Err(DecodeError::InvalidData) => {
+                    resync += 1;
+                    if resync > MAX_RESYNC || !self.skip_byte()? {
+                        break;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(points)
+    }
+
+    fn set_seek_index(&mut self, points: &[(u64, u64)]) {
+        if points.is_empty() {
+            return;
+        }
+        let mut merged: Vec<SeekPoint> = Vec::new();
+        if merged
+            .try_reserve(self.seektable.len().saturating_add(points.len()))
+            .is_err()
+        {
+            return;
+        }
+        merged.extend(self.seektable.iter().copied());
+        merged.extend(points.iter().map(|&(sample, offset)| SeekPoint { sample, offset }));
+        merged.sort_unstable_by_key(|p| p.sample);
+        merged.dedup_by_key(|p| p.sample);
+        self.seektable = merged;
+    }
+
+    fn has_seek_index(&self) -> bool {
+        !self.seektable.is_empty()
     }
 
     fn get_state(&self) -> DecoderState {
