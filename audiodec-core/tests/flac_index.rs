@@ -5,7 +5,10 @@ use std::sync::Arc;
 use audiodec_core::{BytesSource, Decoder, FlacDecoder};
 
 fn load(name: &str) -> Arc<[u8]> {
-    let path = format!("{}/../fuzz/seeds/flac_decode/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/../fuzz/seeds/flac_decode/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let bytes = std::fs::read(&path).expect("读取种子失败");
     Arc::from(bytes)
 }

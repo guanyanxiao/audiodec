@@ -1238,10 +1238,7 @@ impl Decoder for FlacDecoder {
         let src = self.src.as_mut().ok_or(DecodeError::Internal)?;
         src.seek(SeekFrom::Start(audio_offset))
             .map_err(DecodeError::from_source)?;
-        self.buf
-            .as_mut()
-            .ok_or(DecodeError::Internal)?
-            .reset();
+        self.buf.as_mut().ok_or(DecodeError::Internal)?.reset();
         self.pos = 0;
         self.block_start = 0;
         self.block_frames = 0;
@@ -1286,7 +1283,11 @@ impl Decoder for FlacDecoder {
             return;
         }
         merged.extend(self.seektable.iter().copied());
-        merged.extend(points.iter().map(|&(sample, offset)| SeekPoint { sample, offset }));
+        merged.extend(
+            points
+                .iter()
+                .map(|&(sample, offset)| SeekPoint { sample, offset }),
+        );
         merged.sort_unstable_by_key(|p| p.sample);
         merged.dedup_by_key(|p| p.sample);
         self.seektable = merged;
