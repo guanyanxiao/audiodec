@@ -93,6 +93,59 @@ jobs:
           path: bench_results/*.json
           if-no-files-found: error
 
+  # docs/05 T100：素材必须跨平台逐位一致，否则"记哈希 + 逐位对拍"都是空话。
+  # 两个 runner 各生成一次再比 FNV-1a-64；Windows runner 用 MSVC 工具链，
+  # 正好能把 glibc / UCRT 的数学库差异暴露出来。
+  asset-hash:
+    name: asset hash (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: gen-assets
+        run: cargo run -q -p xtask -- gen-assets
+      - name: xtask tests
+        run: cargo test -q -p xtask
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.os }}
+          path: target/bench-assets/assets.json
+          if-no-files-found: error
+
+  asset-hash-compare:
+    name: asset hash compare (cross-platform)
+    needs: asset-hash
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: assets-*
+      - name: compare FNV-1a-64
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          files = sorted(glob.glob("artifacts/*/assets.json"))
+          if len(files) != 2:
+              sys.exit(f"需要恰好两份清单，实际 {len(files)}: {files}")
+          snapshots = []
+          for path in files:
+              manifest = json.load(open(path, encoding="utf-8"))
+              snapshot = {a["name"]: [a["bytes"], a["fnv1a64"]] for a in manifest["assets"]}
+              print(path, manifest["seed"], snapshot)
+              snapshots.append(snapshot)
+          if snapshots[0] != snapshots[1]:
+              sys.exit("跨平台素材哈希不一致（05 T100 复发）")
+          print("跨平台素材哈希一致")
+          PY
+
   # docs/03 8.2：PR 每个 target 2 CPU 分钟（C-21）。这里只拦回归，不替代里程碑出口的配额统计。
   fuzz-smoke:
     name: fuzz smoke (${{ matrix.target }})
