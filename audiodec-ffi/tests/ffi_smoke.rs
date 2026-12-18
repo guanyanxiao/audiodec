@@ -456,14 +456,14 @@ fn open_mp3_memory_and_read() {
     );
     assert_eq!((rate, ch, bits, valid, sf), (44_100, 2, 32, 32, 1));
 
-    // Xing/Info 声明 40 个可播放帧：40 × 1152 = 46080 采样（T35 口径，不含 delay/padding）。
+    // Xing/Info 声明 40 帧，扣除 LAME/Lavc 的 delay 1105 与 padding 875：44100 采样（09 C-41）。
     let mut total = 0u64;
     let mut known = 1i32;
     assert_eq!(
         audio_decoder_get_total_frames(ctx, &mut total, &mut known),
         OK
     );
-    assert_eq!((known, total), (1, 46_080));
+    assert_eq!((known, total), (1, 44_100));
 
     let mut buf = vec![0.0f32; 8192];
     let mut written = 0usize;

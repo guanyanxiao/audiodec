@@ -21,8 +21,8 @@ mod synth;
 mod tables;
 
 pub use self::frame::{
-    id3v2_len, parse_vbr, parse_vbri, parse_xing, playable_to_encoded, ChannelMode, FrameHeader,
-    VbrTag, Version, ID3_MAX_TAG, MAX_RESYNC,
+    id3v2_len, is_index_frame, parse_vbr, parse_vbri, parse_xing, playable_to_encoded, ChannelMode,
+    FrameHeader, VbrTag, Version, ID3_MAX_TAG, MAX_RESYNC,
 };
 
 use self::bits::BitReader;
@@ -66,6 +66,8 @@ pub struct Mp3Decoder {
     delay_samples: u32,
     /// LAME 尾部填充（样点）。
     padding_samples: u32,
+    /// 首帧是 Xing/Info 索引帧时的跳过样点数（T102），否则 0。
+    index_skip: u32,
     /// 待丢弃的输出样点（开头的 delay 裁剪）。
     skip_out: u64,
     /// 不可 seek 时 `open()` 已读走、留给 `decode_one` 的首帧头。
@@ -116,6 +118,7 @@ impl Mp3Decoder {
             frame_index: 0,
             delay_samples: 0,
             padding_samples: 0,
+            index_skip: 0,
             skip_out: 0,
             pending: None,
         }
@@ -156,6 +159,7 @@ impl Mp3Decoder {
         self.frame_index = 0;
         self.delay_samples = 0;
         self.padding_samples = 0;
+        self.index_skip = 0;
         self.skip_out = 0;
         self.pending = None;
     }
@@ -654,7 +658,8 @@ impl Decoder for Mp3Decoder {
         self.frame_index = 0;
         // 不可 seek：`open()` 读走的首帧头不能丢，交给 `decode_one`（05 T96）。
         self.pending = frame_start.is_none().then_some(hdr_bytes);
-        self.skip_out = u64::from(self.delay_samples);
+        // T102：索引帧无音频，整帧丢弃；与 LAME delay 正交，两者叠加（顺序：索引帧 → delay 样点）。
+        self.skip_out = u64::from(self.delay_samples) + u64::from(self.index_skip);
         self.state = DecoderState::Opened;
         Ok(())
     }
@@ -698,21 +703,24 @@ impl Decoder for Mp3Decoder {
             if self.pcm_pos >= self.pcm.len() && !self.decode_one()? {
                 break;
             }
-            // LAME 编码器延迟不属可播放区间（05 T35）：开头按样点丢弃，不计入 position。
+            // 索引帧 + LAME 编码器延迟都不属可播放区间（T35/T102）：开头按**帧**丢弃，
+            // 不计入 position。`skip_out` 的单位是每声道样点，落盘要乘声道数（T103）。
             if self.skip_out > 0 {
-                let avail = (self.pcm.len() - self.pcm_pos) as u64;
-                let drop = self.skip_out.min(avail) as usize;
-                self.pcm_pos += drop;
-                self.skip_out -= drop as u64;
+                let avail = ((self.pcm.len() - self.pcm_pos) / nch) as u64;
+                let drop = self.skip_out.min(avail);
+                self.pcm_pos += drop as usize * nch;
+                self.skip_out -= drop;
                 if self.pcm_pos >= self.pcm.len() {
                     continue;
                 }
             }
             let mut want = (cap_elems - out).min(self.pcm.len() - self.pcm_pos);
             // 尾部填充同理：有 LAME 填充时才按可播放帧数截断。
+            // 边界按"本次调用已交付 + 历史 position"算，只用 position 会把同一次调用内的多次迭代算成同一位置（T103）。
             if self.padding_samples > 0 {
                 if let Some(total) = self.total_frames {
-                    let left = total.saturating_sub(self.position_frames);
+                    let done = self.position_frames.saturating_add((out / nch) as u64);
+                    let left = total.saturating_sub(done);
                     let cap =
                         usize::try_from(left.saturating_mul(nch as u64)).unwrap_or(usize::MAX);
                     want = want.min(cap);
@@ -739,8 +747,10 @@ impl Decoder for Mp3Decoder {
         }
         let spf = self.hdr.samples_per_frame as u64;
         let target = self.total_frames.map_or(frame, |t| frame.min(t));
-        // T35/C-13：对外是"可播放帧"，落到编码帧要加回 delay。
-        let abs = target.saturating_add(u64::from(self.delay_samples));
+        // T35/C-13：对外是"可播放帧"，落到编码帧要加回 delay（T102：再加回索引帧整帧）。
+        let abs = target
+            .saturating_add(u64::from(self.delay_samples))
+            .saturating_add(u64::from(self.index_skip));
         let enc = abs / spf;
         let in_frame = usize::try_from(abs % spf).map_err(|_| DecodeError::Internal)?;
         let nch = usize::from(self.pcm_fmt.channels).max(1);
@@ -831,6 +841,10 @@ impl Mp3Decoder {
                 self.total_frames = tag.playable_frames(hdr.samples_per_frame);
                 self.delay_samples = tag.delay;
                 self.padding_samples = tag.padding;
+                // T102：索引帧只带元数据，不含音频，整帧跳过（不受 delay 是否非 0 影响）。
+                if is_index_frame(p) {
+                    self.index_skip = hdr.samples_per_frame as u32;
+                }
             }
         }
     }

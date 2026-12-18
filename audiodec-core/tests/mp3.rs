@@ -125,21 +125,44 @@ fn xing_with_lame_delay_and_padding() {
         side[4..8].copy_from_slice(&0x0000_0003u32.to_be_bytes());
         side[8..12].copy_from_slice(&1234u32.to_be_bytes()); // frames
         side[12..16].copy_from_slice(&500_000u32.to_be_bytes()); // bytes
-                                                                 // LAME 标签紧跟其后
+                                                                 // 扩展块紧跟其后
         let tag = &mut side[16..];
         tag[..9].copy_from_slice(b"LAME3.100");
-        // 第 25..27 字节：delay = 576 (0x240)，padding = 1105 (0x451)
-        tag[25] = 0x24;
-        tag[26] = 0x04;
-        tag[27] = 0x51;
+        // 第 21..23 字节（LAME tag 规范的 delay/padding 各 12 位）：存 576 与 1105
+        tag[21] = 0x24;
+        tag[22] = 0x04;
+        tag[23] = 0x51;
     });
     let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
     assert_eq!(tag.total_frames, Some(1234));
     assert!(tag.has_lame);
-    assert_eq!(tag.delay, 576);
-    assert_eq!(tag.padding, 1105);
-    // 可播放帧数 = 1234*1152 - 576 - 1105
-    assert_eq!(tag.playable_frames(1152), Some(1_234 * 1152 - 576 - 1105));
+    // 文件里存的是编码器一侧的值，播放端要补解码器延迟 529（C-41）
+    assert_eq!(tag.delay, 576 + 529);
+    assert_eq!(tag.padding, 1105 - 529);
+    // 可播放帧数 = 1234*1152 - (576+529) - (1105-529)
+    assert_eq!(tag.playable_frames(1152), Some(1_234 * 1152 - 1105 - 576));
+}
+
+/// ffmpeg 写的扩展块标识是 `Lavc`，不是 `LAME`；按"首字节非 0"识别（C-41）。
+#[test]
+fn lavc_extension_is_recognised() {
+    let header = hdr_m1_128_stereo();
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let frame = frame_with_ancillary(header, |side| {
+        side[..4].copy_from_slice(b"Info");
+        side[4..8].copy_from_slice(&0x0000_0003u32.to_be_bytes());
+        side[8..12].copy_from_slice(&40u32.to_be_bytes());
+        side[12..16].copy_from_slice(&0x42EFu32.to_be_bytes());
+        let tag = &mut side[16..];
+        tag[..8].copy_from_slice(b"Lavc58.1");
+        tag[21] = 0x24;
+        tag[22] = 0x05;
+        tag[23] = 0x7C;
+    });
+    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    assert!(tag.has_lame);
+    assert_eq!(tag.delay, 1105);
+    assert_eq!(tag.padding, 875);
 }
 
 #[test]
@@ -311,6 +334,25 @@ fn read_buffer_smaller_than_frame_is_invalid_arg() {
     assert_eq!(overflow[channels], 9.0, "尾部残余不得写入");
 }
 
+/// T102/T103：`total_frames` 必须等于实际交付帧数，末尾 `position` 落在 total 上。
+#[test]
+fn total_frames_matches_delivered_frames() {
+    for (name, data) in SEEKS_SEEDS {
+        let (all, nch, _spf) = decode_all(data);
+        let frames = (all.len() / nch) as u64;
+        let mut d = open_mp3(data);
+        let total = d.get_total_frames().expect("这些种子都有 Xing/Info 索引");
+        assert_eq!(total, frames, "{name}：total_frames 与交付帧数不一致");
+        let mut buf = vec![0.0f32; 4096];
+        while d.read_f32(&mut buf).expect("读") > 0 {}
+        assert_eq!(
+            d.get_position(),
+            total,
+            "{name}：EOF 处 position 应等于 total"
+        );
+    }
+}
+
 /// 落点后第 2 帧起逐位相同，落点帧 ≤1e-5（09 C-38：QMF 跨帧历史占 1 帧）。
 #[test]
 fn decoder_seek_matches_sequential_on_every_seed() {
@@ -445,7 +487,8 @@ fn decoder_resyncs_after_garbage_between_frames() {
 fn decoder_stops_after_unrecoverable_garbage() {
     let data = SEEKS_SEEDS[0].1;
     let offs = frame_offsets(data);
-    let mut broken = data[..offs[1]].to_vec();
+    // 从第一个音频帧起（跳过 Xing/Info 索引帧，索引帧本身不产出音频，T102）
+    let mut broken = data[offs[1]..offs[2]].to_vec();
     broken.extend_from_slice(&vec![0u8; 64 * 1024]);
 
     let mut d = open_mp3(&broken);

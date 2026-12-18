@@ -256,13 +256,18 @@ pub fn parse_vbr(payload: &[u8]) -> Option<VbrTag> {
     parse_vbri(payload)
 }
 
+/// 首帧是否为 Xing/Info **索引帧**：该帧只带索引、不含音频（T102）。
+pub fn is_index_frame(payload: &[u8]) -> bool {
+    payload.starts_with(b"Xing") || payload.starts_with(b"Info")
+}
+
 /// Xing / Info 标签。
 #[allow(clippy::indexing_slicing)]
 pub fn parse_xing(p: &[u8]) -> Option<VbrTag> {
     if p.len() < 8 {
         return None;
     }
-    if &p[0..4] != b"Xing" && &p[0..4] != b"Info" {
+    if !is_index_frame(p) {
         return None;
     }
     let flags = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
@@ -288,16 +293,17 @@ pub fn parse_xing(p: &[u8]) -> Option<VbrTag> {
         padding: 0,
         has_lame: false,
     };
-    // LAME 块：0..8 版本、9 method、10 lowpass、11..18 peak、19..21 RG、23 flags、
-    // 24 bitrate、25..27 delay(12)+padding(12)
+    // LAME 扩展块（LAME tag 规范）：索引字段之后紧跟 36 字节扩展，
+    // 首字节是标签类型字符 —— LAME 写 `LAME`、ffmpeg 写 `Lavc`，只要非 0 即存在，
+    // 不按字符串枚举（否则换一个写入器就漏）。delay 与 padding 各 12 位，位于 21..23；
+    // 存的是编码器一侧的值，播放端还要补上解码器延迟 529（规范的 528+1）。
     if let Some(l) = p.get(off..) {
-        if l.len() >= 28 && &l[0..4] == b"LAME" {
+        if l.len() >= 24 && l.first().is_some_and(|&b| b != 0) {
             tag.has_lame = true;
-            let b25 = u32::from(l[25]);
-            let b26 = u32::from(l[26]);
-            let b27 = u32::from(l[27]);
-            tag.delay = (b25 << 4) | (b26 >> 4);
-            tag.padding = ((b26 & 0x0F) << 8) | b27;
+            let enc_delay = (u32::from(l[21]) << 4) | (u32::from(l[22]) >> 4);
+            let enc_padding = ((u32::from(l[22]) & 0x0F) << 8) | u32::from(l[23]);
+            tag.delay = enc_delay + 529;
+            tag.padding = enc_padding.saturating_sub(529);
         }
     }
     Some(tag)

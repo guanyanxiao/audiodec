@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.31
+**版本**：v1.32
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -700,7 +700,7 @@
 
 - 现象：T35 规定的"可播放帧数"在 5 份真实 MP3 上全部报 `None`（`total_frames` 未知），而 `mp3scan` 同一文件能读出 `frames=Some(40)`；播放器只能把时长当未知。
 - 成因：`open()` 里帧头已先读走 4 字节，随后补读整帧时把 `len` 个字节读进 `frame_buf[..len]`——缓冲首字节其实是帧体的第 0 字节，整帧少 4 字节且错位；`parse_first_frame_vbr()` 按"缓冲从帧头算起"去 `header_and_crc() + side_info_len` 取索引区，落到索引区末尾 4 字节之后，`Xing` 魔数自然匹配不上，静默返回 `None`。
-- 处置：缓冲改为完整一帧——先 `split_at_mut(4)` 拷回已读的帧头，再从帧体起点补读 `len - 4` 字节；`Xing`/`Info`/`VBRI` 与 LAME 延迟填充全部恢复。t.mp3 实测 `frames=40` → `total_frames = 40 × 1152 = 46080`（T35 口径，不含 delay/padding）。
+- 处置：缓冲改为完整一帧——先 `split_at_mut(4)` 拷回已读的帧头，再从帧体起点补读 `len - 4` 字节；`Xing`/`Info`/`VBRI` 与 LAME 延迟填充全部恢复。t.mp3 实测 `frames=40` → `total_frames = 40 × 1152 = 46080`（T35 口径，不含 delay/padding）。`SUPERSEDED by T102/T103`：索引帧不再输出、delay/padding 已按 09 C-41 裁剪，现值为 44,100。
 - 必守：凡是"先读头、再补读整帧"的两段式读法，缓冲区起点必须与解析函数约定一致；测试要断言真实样本的 `get_total_frames()` 为 `Some(帧数×spf−delay−padding)`，只测 `parse_vbr()` 截片段会漏掉这类整体错位。
 - 关联：05 T35、09 C-27、`audiodec-core/tests/mp3.rs`、`audiodec-ffi/tests/ffi_smoke.rs` 的 `open_mp3_memory_and_read`。
 
@@ -758,16 +758,25 @@
 - 回归：`audiodec-core/tests/mp3.rs::read_buffer_smaller_than_frame_is_invalid_arg`（容量 1 拒绝且不写字节、位置不动；容量 `channels+1` 只写满一帧）；C 侧由 `run.sh` 的 `ch > 1` 分支覆盖。
 - 必守：**几何约束（帧对齐）属于 `read_*` 的入口条件，不属于调用方**。任何"按元素容量"的接口都必须先做 `len / channels` 检查，"上游会给我整帧"是假设，不是保证。
 
-### T102 MP3 的 Xing/Info 索引帧被当作一帧静音输出，实际交付比 `get_total_frames()` 多一帧 `[V]`（**待裁定**）
+### T102 MP3 的 Xing/Info 索引帧被当作一帧静音输出，实际交付比 `get_total_frames()` 多一帧 `[V]`
 
 - 现象：五个 MP3 种子全部"多一帧"——`t/t_a` 声明 46,080 帧、实交付 47,232；`t_c` 49,536→50,688；`t_d` 23,616→24,192；`t_e` 9,216→9,792，差额恒等于 1 个 `samples_per_frame`。首帧 PCM 实测 `max|x| = 0.0`（纯静音），第 2 帧起才是真实信号；末帧有声，说明不是尾部多解。
-- 成因：`open()` 只把 LAME `delay` 写进 `skip_out`，没处理"首帧是 Xing/Info 索引帧"这件事。索引帧本身是合法 MPEG 帧但无音频，`parse_first_frame_vbr` 只从中读 `frames × spf` 作为 `total_frames`（Xing 的帧数**不含**索引帧自身），而解码循环仍从这一帧开始输出，于是开头多 1152（MPEG-2/2.5 为 576）个静音样点，`get_position()` 收尾也停在 `total + spf`。
+- 成因：`open()` 只把 LAME `delay` 写进 `skip_out`，没处理"首帧是 Xing/Info 索引帧"这件事。索引帧本身是合法 MPEG 帧但无音频，`parse_first_frame_vbr` 只从中读 `frames × spf` 作为 `total_frames`（Xing 的帧数**不含**索引帧自身），而解码循环仍从这一帧开始输出，于是开头多 1152（MPEG-2/2.5 为 576）个静音样点，`get_position()` 收尾也停在 `total + spf`。同批发现 LAME 扩展解析三处错误，一并修复，见 C-41。
 - 为什么一直没被发现：`mp3bitexact` 的基线 `expected.tsv` 记的就是多一帧的结果（`t.mp3 47232`），比对的是"我们自己的历史输出"，不是"长度是否自洽"；`get_total_frames()` 与 `read_*` 之间没有交叉用例，C 冒烟是第一次同时问这两个数。
-- 未决：两条路都能自洽，但会动到不同的既有证据——
-  1. **丢索引帧**：`open()` 时若首帧带 Xing/Info 且无 LAME delay，`skip_out += spf`。输出变成 46,080 = 索引口径，`total_frames` 与交付一致；代价是 PCM 少了开头一帧，`expected.tsv` 六个样本与 09 C-27 表里的 MD5 都要重算，且要与 minimp3 重新对拍（若参考也输出索引帧，bit-exact 基线会先红）。
-  2. **改长度口径**：`total_frames = (index_frames + 1) × spf`（索引帧被交付就计入）。PCM 与 09 证据完全不动，代价是"可播放帧数"与 Xing 索引、与 ffmpeg（该样本按 1.000 s 输出 44,100 帧）都对不上，等于自定一套长度语义。
-- 现状：未改代码。C 冒烟的默认样本集**不含 MP3**，`run.sh` 里有指向本条的注释，避免带着这个不一致进 CI。
+- 处置（已完成，09 C-41 路线 B）：首帧为 Xing/Info 时**无条件**整体跳过 `spf` 个样点（与 LAME delay 正交，不写成"无 delay 才跳"）；同批把 LAME/Lavc 扩展解析修对（首字节非 0 即存在、偏移 21..23、delay `+529`/padding `−529`），六样本输出变为 44,100 / 44,100 / 48,000 / 22,050 / 8,000，与 ffmpeg、minimp3 高层逐字节一致。
+- 回归：`audiodec-core/tests/mp3.rs::total_frames_matches_delivered_frames`（四个种子：`total_frames` == 交付帧数，EOF 处 `position` == total）；`tools/mp3ref/run_gapless.sh`（双口径逐位，进 CI）；C 冒烟默认集合重新含 `t.mp3`（88,200 元素 = 44,100×2）。
 - 必守：`total_frames` 与"实际交付帧数"必须能互相验证，**一个门槛只认一个来源**（与 C-27 同一类错误：让既有输出反向定义判据）。
+
+### T103 LAME/Lavc 扩展解析整条是死路径，且 `skip_out` 单位与尾部截断边界各错一处 `[V]`
+
+- 现象：`mp3scan` 对六个 MP3 种子一律报 `lame=false, delay/pad 0/0`，而文件里实际有 `Lavc58.13` 扩展（帧内索引字段 +120 字节处），delay=1105、padding 875/875/431/461/111。修正解析后，`skip_out` 与 padding 截断两处又各暴露一个缺陷：立体声下 `t.mp3` 交付 44,100.5 帧（多 4 字节），再修边界后又多交 828 帧。
+- 成因三处（都在从未执行过的分支里）：
+  1. `parse_xing` 只认字面量 `LAME`，ffmpeg 写的是 `Lavc`，`has_lame` 恒 false，整条 gapless 路径零覆盖；
+  2. delay/padding 偏移写成 `25..27`，规范是 `21..23`（各 12 位）；且漏了编解码器延迟补偿 `+529 / −529`；
+  3. `read_f32` 把 `skip_out`（单位是**每声道样点**）按**元素**递减，立体声丢掉 1128.5 帧；padding 截断用 `position_frames` 算边界，而该字段只在一次调用结束时推进，同一次调用内多次迭代共用同一位置。
+- 处置（已完成，09 C-41）：解析按"扩展区首字节非 0"识别并取 `21..23`、`+529/−529`；`skip_out` 按帧递减、落元素游标乘声道数；截断边界改用"历史 position + 本次已交付"。
+- 回归：`xing_with_lame_delay_and_padding`（偏移与 529 补偿）、`lavc_extension_is_recognised`（`Lavc` 必须识别）、`total_frames_matches_delivered_frames`、`tools/mp3ref/run_gapless.sh` 双口径。
+- 必守：**只要一段代码从未被任何样本执行过，它就不算"已实现"**。审核 gapless/裁剪/补偿这类开关分支时，必须先找一个能把它打开的真实样本，否则一律按未实现计（本条三个错全部因此长期隐身）。
 
 ### T98 AAC 热路径每帧分配：解析级 `Vec` 重建 + 元素槽懒增长 `[V]`
 
@@ -810,6 +819,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.32 | 2026-12-18 | T102（处置完成）、T103（新增） | T102 按 09 C-41 路线 B 实现：Xing/Info 索引帧无条件跳过；T103 登记 LAME/Lavc 扩展解析三处错误（magic 只认 LAME、偏移 25..27、漏 529 补偿）+ `skip_out` 单位错误 + padding 截断边界错误，均已修；六样本输出与 ffmpeg/minimp3 高层一致 | `tools/mp3ref/run_gapless.sh`；`cargo test -p audiodec-core --test mp3` |
 | v1.31 | 2026-12-18 | 第十编（新增 T101/T102） | T101：MP3 三条读口缺帧对齐守卫，容量不足一帧也写半帧（C 语言冒烟首跑抓到），已修；T102：Xing/Info 索引帧被当作静音帧输出，交付比 `total_frames` 多一帧，五个种子全中，处置方向待裁定 | `audiodec-ffi/tests/c/run.sh`；`cargo run -p audiodec --example mp3dump` 五样本帧数对照 |
 | v1.30 | 2026-12-18 | T100（处置完成） | `sin` 换纯 Rust 确定性实现（象限归约 + 固定阶 Taylor），新哈希 Linux/Windows 实测一致，CI 加双平台比对 job | `7d8f24c`；两平台 `gen-assets` 输出对照 |
 | v1.29 | 2026-12-18 | T100（新增） | `gen-assets` 的"确定性"只在本机成立：`f32::sin` 走平台 libm，Linux/Windows 生成物哈希不同（字节数相同） | 两平台 `assets.json` 哈希对照；处置待裁定 |

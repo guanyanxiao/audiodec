@@ -15,12 +15,12 @@ libdir=$root/target/release
 if [ "$#" -gt 0 ]; then
     samples=$*
 else
-    # MP3 暂不在默认集合里：T102（Xing/Info 索引帧被当作一帧静音输出，
-    # 实际交付比 get_total_frames() 多一帧）尚未裁定处理方向，见 05 T102。
+    # MP3 从 T102/T103 修复（09 C-41）后回到默认集合：total_frames 与交付帧数自洽。
     samples="$root/fuzz/seeds/probe/01_wav_mono48k.wav
 $root/fuzz/seeds/wav_decode/ext_s16ext.wav
 $root/fuzz/seeds/flac_decode/05_ramp_stereo16.flac
-$root/audiodec-core/tests/data/aac/aac_44100_2_192k.aac"
+$root/audiodec-core/tests/data/aac/aac_44100_2_192k.aac
+$root/fuzz/seeds/mp3_decode/t.mp3"
 fi
 
 cd "$root"
