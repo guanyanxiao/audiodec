@@ -1,0 +1,23 @@
+{
+  "cpu": "AMD EPYC 9Y24 96-Core Processor",
+  "cores": 4,
+  "os": "Linux 6.6.95.bck.4-rc6-amd64",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "commit": "f01f86a",
+  "reference_only": true,
+  "note": "非主基线机型：仅可同机前后比较，不作 G6 验收",
+  "criterion": "median.point_estimate",
+  "benches": [
+    { "id": "first_frame_latency/aac_44k_stereo", "median_ms": 0.6167 },
+    { "id": "first_frame_latency/flac_16k_stereo_16bit", "median_ms": 0.4248 },
+    { "id": "first_frame_latency/mp3_44k_stereo", "median_ms": 0.3286 },
+    { "id": "first_frame_latency/wav_44k_stereo_16bit", "median_ms": 0.3134 },
+    { "id": "large_10min/mid_seek_plus_30s", "median_ms": 2.7881 },
+    { "id": "seek_random_1000/mp3_seed", "median_ms": 309.7932 },
+    { "id": "seek_random_1000/wav_10min", "median_ms": 0.6027 },
+    { "id": "throughput/aac_44k_stereo", "median_ms": 4.8299 },
+    { "id": "throughput/flac_16k_stereo_16bit", "median_ms": 1.2146 },
+    { "id": "throughput/mp3_44k_stereo", "median_ms": 1.5984 },
+    { "id": "throughput/wav_44k_stereo_16bit", "median_ms": 5.9761 }
+  ]
+}

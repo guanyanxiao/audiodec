@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.18
+**版本**：v1.27
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -730,6 +730,17 @@
 - 定向 fuzz（2026-12-18）：自造 39 份靶向语料（帧头前后插随机/零/伪造同步字垃圾、帧内截断、400 组 `0xFFFB` 串、尾部 16 KiB / 64 KiB 零区、去 ID3 前导），`mp3_decode` 跑 601 s / 68,747 次执行，零 crash、零超时（`-timeout=10`）、零 artifact。长跑打不到错误路径，必须靠这种靶向语料才压到滑窗与 64 KiB 边界。
 - 关联：05 T23/T96、09 C-37/C-38、`audiodec-core/tests/mp3.rs` 的 `decoder_resyncs_after_garbage_between_frames`、`decoder_stops_after_unrecoverable_garbage`、`garbage_keeps_total_unknown_and_position_untouched`（无索引恒 `None`、扫描不推 position）；`fuzz/fuzz_budget.tsv` 2026-12-18 行。
 
+### T98 AAC 热路径每帧分配：解析级 `Vec` 重建 + 元素槽懒增长 `[V]`
+
+- 现象：G5 的计数分配器用例（`audiodec-ffi/tests/memory_budget.rs`）第一次跑就把 AAC 照出来——`read_f32` 期间每帧都在分配，8 次读取累计 66 次；wav/flac/mp3 同时是 0。03 第三编 3.1 明确 `read_*` 零分配，属真缺陷，不是测量噪声。
+- 成因（两处叠加）：
+  1. `ics::parse_block` 每次新建 `Vec<ElementHead>` 装 `raw_data_block` 的元素，容量从 0 长起；
+  2. `FrameDecoder::element_slot` 的元素状态槽是首次用到才 `push`，`Vec<ElementState>` 在热路径上扩容（`ElementState` 单个约 8KB，一次扩容就是一次肉眼可见的分配）。
+- 处置：`parse_block_into(&mut Vec<ElementHead>)` 复用缓冲（`parse_block` 保留为薄封装，公开 API 不变）；`FrameDecoder` 持有 `scratch` 与预置 8 个元素槽，`decode_block` 借出缓冲、解完归还（出错也归还，容量不丢）。元素数受 `id_syn_ele` 3 位限制最多 8 个，所以 `with_capacity(8)` 是封顶值而不是拍脑袋。
+- 实测：aac 常驻 297,441 B、`read_f32` 分配 **66 → 4 → 0**（先复用解析缓冲降到 4，再预留槽位降到 0）；四格式常驻均 ≤300KB，远低于 4MB。
+- 必守：热路径上的"临时容器"一律由解码器持有并跨帧复用，禁止在 `read_*` 里 `Vec::new()`；`Vec` 的增长点必须挪到 `open()`。G5 用例是这条的唯一执行证据，删它等于让缺陷复发。
+- 关联：03 第一编/第二编 2.2/第三编 3.1、`audiodec-core/src/decoders/aac/{ics.rs,frame.rs}`、`audiodec-ffi/tests/memory_budget.rs`。
+
 ### T90 `fill_element` / `data_stream_element` 的 8 位扩展计数取 0 时无符号下溢 `[V]`
 
 - 现象：fuzz 首轮（2026-12-17，CI run 50016546772）`aac_decode` 四个分片全部崩溃，栈顶同一行：`ics.rs` 的 `count += br.read(8)? as usize - 1`，`0 - 1` 下溢 panic（fuzz 构建开着 overflow check，release 会静默回绕成天文数字去 `skip_bits`）。
@@ -760,6 +771,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.27 | 2026-12-18 | T98（新增） | AAC 热路径每帧分配（解析级 Vec + 元素槽懒增长）被 G5 计数分配器用例揪出，66→0；同步修 ics/frame | `audiodec-ffi/tests/memory_budget.rs` 实测 |
 | v1.26 | 2026-12-18 | T93（修订） | ADIF 从「未接、语义待核定」改为「明确拒绝」，落点 09 C-40（FFmpeg 全系列无 ADIF 容器、ISO 原文未取得，按 C-33 属无法核定；解除条件已写死） | 项目所有者 2026-12-18 签字 C-40 |
 | v1.25 | 2026-12-18 | 第十编（新增 T97） | T97：MP3 重同步落地时的两个坑——块读吞掉同步字之后的字节、重同步清空 `pcm` 导致全程零输出（`restart_at` 同病）；记实测与三条必守 | 插入垃圾与 64 KiB 纯零垃圾两个回归用例 |
 | v1.24 | 2026-12-18 | 第十编（新增 T96） | T96：MP3 `seek` 预热起点（回溯 `mdb==0`，上限 32 帧）、不可 seek 源首帧头交接、LAME `delay/padding` 在解码侧裁剪；记 4 样本 × 4 落点逐位相等 | 09 C-38/C-39 草案；`decoder_seek_matches_sequential_on_every_seed` |
