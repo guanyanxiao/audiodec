@@ -44,24 +44,56 @@ fn command_line(program: &str, args: &[&str]) -> String {
         .map_or_else(|| "unknown".to_string(), |s| s.trim().to_string())
 }
 
+/// 跑一段 PowerShell：主基线机是 Windows，`wmic` 在新系统上已被移除，CIM 最稳。
+fn powershell(script: &str) -> String {
+    command_line(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    )
+}
+
+/// `rustc -vV` 的 `host:` 行：同一台机器上 MSVC 与 GNU 工具链的产物性能会差，指纹要记。
+fn host_triple() -> String {
+    command_line("rustc", &["-vV"])
+        .lines()
+        .find_map(|l| l.strip_prefix("host:").map(|v| v.trim().to_string()))
+        .unwrap_or_else(|| "unknown-host".to_string())
+}
+
 fn fingerprint() -> Fingerprint {
-    let cpu = read_first_line_matching("/proc/cpuinfo", "model name")
-        .unwrap_or_else(|| "unknown-cpu".to_string());
-    // 直接数 `processor` 行：`cpu cores` 在同一物理封装的多核上会给"每颗核数"，
-    // 容器里也可能缺字段，数行最不容易错。
-    let cores = fs::read_to_string("/proc/cpuinfo").map_or(0, |t| {
-        t.lines().filter(|l| l.starts_with("processor")).count()
-    });
-    // /etc/os-release 的 PRETTY_NAME 带引号，去掉首尾引号便于文件名与 JSON 使用。
-    let os = read_first_line_matching("/etc/os-release", "PRETTY_NAME")
-        .map(|v| v.trim_matches('"').to_string())
-        // 精简镜像里没有 os-release：退回内核版本，至少能区分 Linux 版本线。
-        .unwrap_or_else(|| command_line("uname", &["-sr"]));
+    // `cfg!` 而不是 `#[cfg]`：两条分支都要过类型检查，Linux 上也不会被删掉。
+    let (cpu, cores, os) = if cfg!(windows) {
+        let cpu = powershell("(Get-CimInstance Win32_Processor).Name");
+        // 与 Linux 侧口径一致：都数逻辑处理器（Linux 数 `processor` 行）。
+        let cores = std::env::var("NUMBER_OF_PROCESSORS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        (
+            cpu,
+            cores,
+            powershell("[Environment]::OSVersion.VersionString"),
+        )
+    } else {
+        let cpu = read_first_line_matching("/proc/cpuinfo", "model name")
+            .unwrap_or_else(|| "unknown-cpu".to_string());
+        // 直接数 `processor` 行：`cpu cores` 在同一物理封装的多核上会给"每颗核数"，
+        // 容器里也可能缺字段，数行最不容易错。
+        let cores = fs::read_to_string("/proc/cpuinfo").map_or(0, |t| {
+            t.lines().filter(|l| l.starts_with("processor")).count()
+        });
+        // /etc/os-release 的 PRETTY_NAME 带引号，去掉首尾引号便于文件名与 JSON 使用。
+        let os = read_first_line_matching("/etc/os-release", "PRETTY_NAME")
+            .map(|v| v.trim_matches('"').to_string())
+            // 精简镜像里没有 os-release：退回内核版本，至少能区分 Linux 版本线。
+            .unwrap_or_else(|| command_line("uname", &["-sr"]));
+        (cpu, cores, os)
+    };
     Fingerprint {
         cpu,
         cores,
         os,
-        rustc: command_line("rustc", &["-V"]),
+        rustc: format!("{} host={}", command_line("rustc", &["-V"]), host_triple()),
         commit: command_line("git", &["rev-parse", "--short", "HEAD"]),
     }
 }

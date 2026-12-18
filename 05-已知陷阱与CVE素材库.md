@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.28
+**版本**：v1.29
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -739,6 +739,15 @@
 - 回归：`audiodec-core/tests/mp3.rs::mixed_stream_headers_rejected_and_seek_stays_classified`（样本 `audiodec-core/tests/data/mp3/mixed_header_sr_ch.mp3`，同时进 `fuzz/seeds/{mp3_decode,probe}/`）；修复后 `decode_probe` 再跑 181 s / 27,253 次执行，零 crash、零 artifact，新增覆盖 712 units。
 - 关联：03 第八编 8.1、07 第四编、09 C-31、`fuzz/fuzz_targets/decode_probe.rs`、`audiodec-core/src/decoders/mp3.rs` 的 `decode_attempt`/`seek`。
 
+### T100 `gen-assets` 的"确定性"只在本机成立：`f32::sin` 走平台 libm，跨平台哈希不同 `[V]`
+
+- 现象：同一 `xtask gen-assets`（同一 seed `0x5eed202612180001`）在云主机 Linux 与用户 Windows 机上生成的素材，**字节数完全相同、FNV-1a-64 不同**：`normal_44k_stereo_16bit.wav` Linux `bbde620a53770eb6` / Windows `d882f40a27858575`；`large_10min.wav` Linux `3f13dc815b05fdb5` / Windows `932b8e3b08d25509`。
+- 成因：`assets.rs` 用 `f32::sin` 造双正弦，`std::f32::sin` 转发到平台 libm（glibc / UCRT / msvcrt 实现不同），末位舍入不同 → 个别样点差 1 LSB。LCG 噪声与哈希本身是纯整数、跨平台一致，所以差异只来自正弦。
+- 影响：素材内容有 1 LSB 级差异，吞吐/延迟基准不受影响（同机前后比较仍然有效，03 7.3 也禁止跨硬件比较），但"确定性生成 + 记哈希"的承诺在跨平台时不成立，用它做逐位对拍会误判。
+- 处置（待裁定，见 09 草案）：把 `sin` 换成纯 Rust 确定性实现（象限归约 + `[-π/4, π/4]` 多项式），生成物哈希届时会变一次，需同批更新 `assets.json` 与文档里的哈希。
+- 必守：凡是"素材由工具确定性生成、并把哈希写进文档"的地方，**不许依赖平台数学库**；`f32::sin/cos/exp/powf` 都是平台相关，整数运算与四则运算才是确定性的。
+- 关联：`xtask/src/assets.rs`、03 第七编 7.3、`bench_results/`。
+
 ### T98 AAC 热路径每帧分配：解析级 `Vec` 重建 + 元素槽懒增长 `[V]`
 
 - 现象：G5 的计数分配器用例（`audiodec-ffi/tests/memory_budget.rs`）第一次跑就把 AAC 照出来——`read_f32` 期间每帧都在分配，8 次读取累计 66 次；wav/flac/mp3 同时是 0。03 第三编 3.1 明确 `read_*` 零分配，属真缺陷，不是测量噪声。
@@ -780,6 +789,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.29 | 2026-12-18 | T100（新增） | `gen-assets` 的"确定性"只在本机成立：`f32::sin` 走平台 libm，Linux/Windows 生成物哈希不同（字节数相同） | 两平台 `assets.json` 哈希对照；处置待裁定 |
 | v1.28 | 2026-12-18 | T99（新增） | 新建 `decode_probe` 首跑抓到混流：MP3 码流内换采样率/声道导致 `seek` 返回 `Internal`；改为 `InvalidData` + 码流一致性检查 | 回归 `mixed_stream_headers_rejected_and_seek_stays_classified` |
 | v1.27 | 2026-12-18 | T98（新增） | AAC 热路径每帧分配（解析级 Vec + 元素槽懒增长）被 G5 计数分配器用例揪出，66→0；同步修 ics/frame | `audiodec-ffi/tests/memory_budget.rs` 实测 |
 | v1.26 | 2026-12-18 | T93（修订） | ADIF 从「未接、语义待核定」改为「明确拒绝」，落点 09 C-40（FFmpeg 全系列无 ADIF 容器、ISO 原文未取得，按 C-33 属无法核定；解除条件已写死） | 项目所有者 2026-12-18 签字 C-40 |
