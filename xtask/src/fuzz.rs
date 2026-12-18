@@ -17,6 +17,9 @@ const G4_TARGETS: &[&str] = &["wav_decode", "flac_decode", "mp3_decode", "decode
 /// 发版前的累计门槛：72 CPU 小时（03 8.2）。
 const TARGET_SECONDS: u64 = 72 * 3600;
 
+/// 求和与快照的差额告警下限（秒）；实际阈值取它与快照 1% 的较大者。
+const DIVERGE_FLOOR: i64 = 1000;
+
 /// 单行解析结果。
 #[derive(Debug, PartialEq, Eq)]
 enum Row {
@@ -184,9 +187,27 @@ pub fn run() -> Result<bool, String> {
     println!(
         "机器求和 − 快照 = {delta:+} s（账本里标注\"未计入预算\"的小额烟测由人工排除，机器只看秒数列）"
     );
+    // 取小判定的副作用：快照一旦忘记更新，旧值会被静默采用，CI 照旧绿。差得多就喊一声。
+    if diverges(totals.g4, snapshot) {
+        println!(
+            "WARN: ledger sum and snapshot diverge（差额 {delta:+} s 超过 max({} s, 快照的 1%)）：快照可能过期，请核对并补写；判定仍取小",
+            thousands(DIVERGE_FLOOR as u64)
+        );
+    }
     // 保守判定：两者取小，谁也不许单独把结论拉过线。
     let gate = totals.g4.min(snapshot);
     verdict(gate)
+}
+
+/// 差额告警阈值：`|求和 − 快照| > max(1000 s, 快照的 1%)` 就提示快照可能过期。
+///
+/// 只提示、不改判定——手写快照可以让人更严格地失败，但不能让人达标。
+fn diverges(sum: u64, snapshot: u64) -> bool {
+    let delta = (i64::try_from(sum).unwrap_or(i64::MAX)
+        - i64::try_from(snapshot).unwrap_or(i64::MAX))
+    .abs();
+    let one_percent = (snapshot as f64 * 0.01) as i64;
+    delta > DIVERGE_FLOOR.max(one_percent)
 }
 
 fn verdict(seconds: u64) -> Result<bool, String> {
@@ -255,6 +276,17 @@ mod tests {
     fn gate_is_conservative() {
         assert!(verdict(TARGET_SECONDS).expect("达标"));
         assert!(!verdict(TARGET_SECONDS - 1).expect("未达标"));
+    }
+
+    #[test]
+    fn divergence_warning_threshold() {
+        // 当前账本的真实差额：661 s，低于 1000 s 下限，不吵。
+        assert!(!diverges(414_820, 414_159));
+        // 大账本看 1%：414,159 s 的 1% ≈ 4,141 s，3,000 s 不吵、5,000 s 要吵。
+        assert!(!diverges(417_159, 414_159));
+        assert!(diverges(419_159, 414_159));
+        // 双向都算：快照反而更大也要提示（可能是快照被手工改高）。
+        assert!(diverges(410_000, 414_159));
     }
 
     #[test]
