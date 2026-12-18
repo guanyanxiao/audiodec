@@ -18,7 +18,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 | WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE | 完整 | RF64/BW64、RIFX、ALaw/µLaw、ADPCM、MP3-in-WAV |
 | FLAC | 原生 FLAC（RFC 9639） | 完整 | Ogg-FLAC、bps > 32 |
 | MP3 | MPEG-1/2/2.5 **Layer III** | 解码完整（bit-exact 对拍）+ 统一入口/FFI 已接 + **采样精确 `seek`**（位储器预热）+ **坏帧重同步**（≤64 KiB 内重找同步字） | Layer I/II、free-format 码率；无 Xing/VBRI 时不给时长 |
-| AAC | ADTS / **LC profile**（ADIF 待核） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **探测层与统一入口已接**（两帧头判据见 05 T93；`AacDecoder` 实现 `Decoder`，FFI 可开） | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装；单帧流与 ADIF 探测不出 |
+| AAC | ADTS / **LC profile**（ADIF 不支持，见 09 C-40） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **探测层与统一入口已接**（两帧头判据见 05 T93；`AacDecoder` 实现 `Decoder`，FFI 可开） | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装；单帧流与 ADIF 探测不出 |
 
 ## 已知限制（必须提前知道）
 
@@ -27,7 +27,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **位置单位统一为采样帧**：`seek`/`get_position`/`get_total_frames` 都是"帧"，`read_*` 返回交织样本元素数（声道数的整数倍）。
 - **MP3 的 `seek` 与重同步口径**：`seek()` 采样精确——先回溯到最近 `main_data_begin == 0` 的帧（上限 32 帧）补齐位储器与合成滤波历史，落点帧与顺序解码逐位相同；坏帧丢弃后在 64 KiB 内重找自洽帧头，连续 32 次失败才判流结束，重同步期间不推进 position；`get_total_frames()` 仅在 Xing/VBRI 存在时给出，**无周边索引时长度未知**（既定语义，不是缺陷）。LAME `delay/padding` 只在标签存在时裁剪，与 `total_frames` 同源。
 - **MP3 的 `seek` 代价与文件大小成正比**：每次远距离 seek 都会从文件头扫一遍帧头（只读帧头与侧信息，不解码），不建内存索引；不可 seek 的流只能前向 seek，回退返回 `UNSUPPORTED`。
-- **AAC 已进统一入口，限制如下**：`probe()` 按 09 C-30 第 7 项用「合法 ADTS 头 + 按其帧长定位到的第二帧头也合法」判定，因此**单帧流和超过 8185 字节的单帧探测不出**，ADIF 未被识别（语义待核定）。`AacDecoder` 已实现 `Decoder`：只解 LC（Main/SSR/LTP、SBR/PS 一律 `UNSUPPORTED`），只收单/双声道与单块帧（`raw_blocks != 0` 拒绝），ADTS 无索引故 `total_frames` 恒 `None`，尾帧不足一整帧按流结束（截断录音可播）。`seek` 帧对齐且精确：落点前先解前置帧补 IMDCT 重叠，落点帧与顺序解码逐位相同；带 PNS 噪声带的落点帧因噪声种子起点不同有 ≤1e-5 残差，之后各帧恢复逐位相同。非可 seek 源只能前向 seek。
+- **AAC 已进统一入口，限制如下**：`probe()` 按 09 C-30 第 7 项用「合法 ADTS 头 + 按其帧长定位到的第二帧头也合法」判定，因此**单帧流和超过 8185 字节的单帧探测不出**，ADIF 明确不支持（09 C-40：无可核定证据，`ADIF` 开头一律 `UNSUPPORTED`）。`AacDecoder` 已实现 `Decoder`：只解 LC（Main/SSR/LTP、SBR/PS 一律 `UNSUPPORTED`），只收单/双声道与单块帧（`raw_blocks != 0` 拒绝），ADTS 无索引故 `total_frames` 恒 `None`，尾帧不足一整帧按流结束（截断录音可播）。`seek` 帧对齐且精确：落点前先解前置帧补 IMDCT 重叠，落点帧与顺序解码逐位相同；带 PNS 噪声带的落点帧因噪声种子起点不同有 ≤1e-5 残差，之后各帧恢复逐位相同。非可 seek 源只能前向 seek。
 - **FLAC 的大块 × 多声道组合会被拒绝**：`blocksize × channels` 超出预算表时 `open()` 返回 `UNSUPPORTED`，不静默降级。
 - **FLAC 32-bit 立体声走 33 位侧声道**：mid/left/right-side 的侧声道位宽 = bps+1 = 33（RFC 9639 §9.2.2），已支持并有单测；与真实 `flac -8 --lax` 样本逐字节对拍通过。
 - **WAV 的 `data` 长度超标按文件尾钳制**：流式（`0xFFFFFFFF`）或中断录音的 `data` 长度大于实际字节时，读到文件尾为止、`total_frames` 报实际帧数（09 C-36）；`fmt ` 等结构块仍按 T17 严判。
