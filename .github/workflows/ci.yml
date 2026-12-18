@@ -70,6 +70,60 @@ jobs:
       - name: mp3bitexact
         run: cargo run -q -p audiodec --example mp3bitexact -- fuzz/seeds/mp3_decode
 
+  # docs/03 第七编：基准素材确定性生成 + criterion 跑一遍。
+  # 只留基线、不设阈值 —— G6 的达标判定只认主基线机型（i5-8250U）跑出的数字（00 第二编 G6）。
+  bench-smoke:
+    name: bench smoke (baseline only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: gen-assets
+        run: cargo run -q -p xtask -- gen-assets
+      - name: bench (quick)
+        run: cargo bench -p audiodec --bench decode -- --quick
+      - name: bench-report
+        run: cargo run -q -p xtask -- bench-report --reference-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench_results/*.json
+          if-no-files-found: error
+
+  # docs/03 8.2：PR 每个 target 2 CPU 分钟（C-21）。这里只拦回归，不替代里程碑出口的配额统计。
+  fuzz-smoke:
+    name: fuzz smoke (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wav_decode, flac_decode, mp3_decode, aac_decode]
+    env:
+      # fuzz 依赖 nightly 的 sanitizer；覆盖仓库里钉的 stable 版本。
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run ${{ matrix.target }} 120s
+        run: |
+          cd fuzz
+          mkdir -p corpus/${{ matrix.target }}
+          cp -n seeds/${{ matrix.target }}/* corpus/${{ matrix.target }}/ 2>/dev/null || true
+          cargo fuzz run ${{ matrix.target }} -- -max_total_time=120 -timeout=30 -rss_limit_mb=1024 -print_final_stats=1
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-smoke-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
   # docs/09 C-30 第 7 项第 1 目：位流与侧信息层零容差（快照回归；正确性依据是一次性对参考实现的核定）
   aac-stage-exact:
     name: aac stage-exact (C-30 7.1)

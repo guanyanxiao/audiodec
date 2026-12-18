@@ -59,6 +59,8 @@ struct ElementState {
 pub struct FrameDecoder {
     sampling_index: u8,
     elements: Vec<ElementState>,
+    /// `raw_data_block` 解析结果缓冲，跨帧复用（热路径零分配）。
+    scratch: Vec<ElementHead>,
     pns: PnsState,
     channels: Option<usize>,
 }
@@ -68,7 +70,12 @@ impl FrameDecoder {
     pub fn new(sampling_index: u8) -> Self {
         Self {
             sampling_index,
-            elements: Vec::new(),
+            // 同理预留元素实例槽：常见码流 1–2 个（CPE + 填充），预留 8 个覆盖
+            // 多实例复用；超出的罕见码流退化为一两次分配，不改变正确性。
+            elements: Vec::with_capacity(8),
+            // open() 期一次性预留：单帧元素数受 id_syn_ele 3 位限制，最多 8 个，
+            // 之后热路径不再扩容（03 第三编 3.1）。
+            scratch: Vec::with_capacity(8),
             pns: PnsState::new(),
             channels: None,
         }
@@ -87,8 +94,21 @@ impl FrameDecoder {
         payload: &[u8],
         out: &mut [f32],
     ) -> Result<FrameInfo, DecodeError> {
-        let elements = ics::parse_block(payload, self.sampling_index)?;
-        let Some(head) = audio_element(&elements)? else {
+        // 缓冲借出去解块，解完归还：容量跨帧保留，出错也不丢。
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let parsed = ics::parse_block_into(payload, self.sampling_index, &mut scratch);
+        let result = parsed.and_then(|()| self.decode_parsed(&scratch, out));
+        self.scratch = scratch;
+        result
+    }
+
+    /// 解已解析好的元素序列，输出交错 PCM。
+    fn decode_parsed(
+        &mut self,
+        elements: &[ElementHead],
+        out: &mut [f32],
+    ) -> Result<FrameInfo, DecodeError> {
+        let Some(head) = audio_element(elements)? else {
             return Ok(FrameInfo {
                 channels: self.channels.unwrap_or(0),
                 samples: 0,

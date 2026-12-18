@@ -11,3 +11,11 @@ repository.workspace = true
 [dependencies]
 audiodec-core = { path = "../audiodec-core" }
 audiodec-io = { path = "../audiodec-io" }
+
+[dev-dependencies]
+# 03 第七编 7.1：吞吐/延迟基准一律用 criterion；只在本 crate 的 bench target 里用。
+criterion = "0.8"
+
+[[bench]]
+name = "decode"
+harness = false

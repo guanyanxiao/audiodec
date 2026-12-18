@@ -1,8 +1,17 @@
-//! 构建期工具。当前只有 `abi-check`（00 第二编 G2、03 第八编）。
+//! 构建期工具：`abi-check`（00 第二编 G2、04 第八编）、`gen-assets`（03 7.1、C-15）、
+//! `bench-report`（03 7.3）。
 //!
-//! 用法：`cargo run -q -p xtask -- abi-check`
+//! 用法：
+//! ```text
+//! cargo run -q -p xtask -- abi-check
+//! cargo run -q -p xtask -- gen-assets
+//! cargo run -q -p xtask -- bench-report
+//! ```
 //!
 //! 该工具**不是库的依赖**：没有任何 crate 依赖它，它只在开发机与 CI 里被调用。
+
+mod assets;
+mod bench;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -14,7 +23,9 @@ use std::process::Command;
 const SYMBOL_PREFIX: &str = "audio_decoder_";
 
 fn main() -> std::process::ExitCode {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flags = args.get(1..).unwrap_or(&[]).to_vec();
+    match args.first().map(String::as_str) {
         Some("abi-check") => match abi_check() {
             Ok(true) => std::process::ExitCode::SUCCESS,
             Ok(false) => std::process::ExitCode::FAILURE,
@@ -23,8 +34,25 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::from(2)
             }
         },
+        Some("gen-assets") => match assets::run() {
+            Ok(n) => {
+                println!("生成 {n} 份基准素材");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("gen-assets 失败：{err}");
+                std::process::ExitCode::from(2)
+            }
+        },
+        Some("bench-report") => match bench::run(flags.iter().any(|f| f == "--reference-only")) {
+            Ok(_) => std::process::ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("bench-report 失败：{err}");
+                std::process::ExitCode::from(2)
+            }
+        },
         _ => {
-            eprintln!("用法：cargo run -q -p xtask -- abi-check");
+            eprintln!("用法：cargo run -q -p xtask -- <abi-check|gen-assets|bench-report>");
             std::process::ExitCode::from(2)
         }
     }

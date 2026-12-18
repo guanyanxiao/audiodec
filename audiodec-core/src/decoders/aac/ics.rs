@@ -323,14 +323,27 @@ pub fn parse_head(payload: &[u8], sampling_index: u8) -> Result<ElementHead, Dec
 
 /// 逐元素解完一个 `raw_data_block`（`FIL`/`DSE` 只记长度，不产出谱线）。
 pub fn parse_block(payload: &[u8], sampling_index: u8) -> Result<Vec<ElementHead>, DecodeError> {
-    let mut br = BitReader::new(payload);
     let mut out = Vec::new();
+    parse_block_into(payload, sampling_index, &mut out)?;
+    Ok(out)
+}
+
+/// 同 [`parse_block`]，但复用调用方的缓冲。
+///
+/// 热路径（`read_*`）必须走这个版本：缓冲容量在首帧后稳定，之后不再分配（03 第三编 3.1）。
+pub fn parse_block_into(
+    payload: &[u8],
+    sampling_index: u8,
+    out: &mut Vec<ElementHead>,
+) -> Result<(), DecodeError> {
+    out.clear();
+    let mut br = BitReader::new(payload);
     loop {
         let head = parse_element(&mut br, sampling_index)?;
         let end = head.id == ElementId::End;
         out.push(head);
         if end {
-            return Ok(out);
+            return Ok(());
         }
     }
 }
