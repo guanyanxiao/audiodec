@@ -1,7 +1,14 @@
 name: release artifacts
 
-# 打 tag 或手动触发时，编译 Windows x64 交付物（dll + 导入库 + 头文件 + 许可）并挂到对应 Release。
-# 版本号唯一来源是根 Cargo.toml 的 [workspace.package] version；包名、说明文件里的版本都从它取。
+# 打 tag 或手动触发时，按平台编译交付物并挂到对应 Release。
+# 版本号唯一来源是根 Cargo.toml 的 [workspace.package] version；包名与包内说明都从它取。
+#
+# 平台口径：
+#   windows-latest  → x64 dll（cdylib）+ 导入库 + 静态库 + pdb
+#   ubuntu-latest   → linux x64 / arm64 的 .so + .a
+#   ubuntu-latest   → android arm64-v8a / armeabi-v7a / x86_64 的 .so（jniLibs 布局，NDK 编）
+#   macos-latest    → macOS universal（x86_64 + arm64）dylib + 静态库
+#   macos-latest    → iOS 设备与模拟器静态库（iOS 不允许 cdylib，只出 .a）
 on:
   workflow_dispatch:
     inputs:
@@ -17,119 +24,245 @@ permissions:
   contents: write
 
 jobs:
-  windows-dll:
-    name: windows x64 dll package
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      ver: ${{ steps.v.outputs.ver }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - id: v
+        run: |
+          echo "ver=$(grep -m1 '^version = "' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+          echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: windows x64 (dll)
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-
-      - name: rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: build cdylib
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p audiodec-ffi
         shell: pwsh
-        run: cargo build --release -p audiodec-ffi
 
-      - name: assemble package
+      - name: assemble
         shell: pwsh
+        env:
+          VER: ${{ needs.version.outputs.ver }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-          $tag = "${{ inputs.tag }}"
-          if (-not $tag) { $tag = "${{ github.ref_name }}" }
-          $name = "audiodec-$ver-win64"
+          $name = "audiodec-$env:VER-win64"
           $dir = "dist/$name"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-
-          # 交付物：动态库 + 导入库 + 调试符号（PDB 供宿主调试用，可删）
           Copy-Item target/release/audiodec_ffi.dll $dir
-          $libs = Get-ChildItem target/release -Filter "*audiodec_ffi*.lib" -ErrorAction SilentlyContinue
-          foreach ($l in $libs) { Copy-Item $l.FullName $dir }
-          $pdb = Get-ChildItem target/release -Filter "audiodec_ffi.pdb" -ErrorAction SilentlyContinue
-          foreach ($p in $pdb) { Copy-Item $p.FullName $dir }
-
-          # 头文件与许可（MP3 数值表来自 minimp3，NOTICE 必须随包）
+          Get-ChildItem target/release -Filter "*audiodec_ffi*.lib" | ForEach-Object { Copy-Item $_.FullName $dir }
+          Get-ChildItem target/release -Filter "audiodec_ffi.pdb" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName $dir }
           Copy-Item include/audio_decoder.h $dir
           Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE $dir
-
-          # 包内说明：调用形态与版本口径（示例与 include/audio_decoder.h 逐符号对齐）
-          $readme = @"
-          audiodec $ver — Windows x64 解码引擎（C ABI，ABI 版本 1）
-
-          内容
-            audiodec_ffi.dll        动态库（cdylib）
-            audiodec_ffi.dll.lib    导入库（MSVC / MinGW 链接用）
-            audiodec_ffi.lib        静态库（staticlib，可选，需自行链接 C 运行时）
-            audio_decoder.h         手写头文件（C11 可用，无 bindgen）
-            NOTICE      许可：无；MP3 数值表取自 minimp3（CC0）
-            audiodec_ffi.pdb        调试符号（可选，宿主调试用）
-
-          支持格式：WAV(PCM) / FLAC / MP3 Layer III / AAC-LC(ADTS)
-
-          最短用法（C11，完整可编译）：
-            #include <stdio.h>
-            #include "audio_decoder.h"
-
-            int main(void) {
-                FILE *out = fopen("out.f32", "wb");
-                AudioDecoderContext *ctx = audio_decoder_new();
-                if (!ctx) return 1;
-                if (audio_decoder_open_file(ctx, "in.mp3") != AUDIO_DECODER_OK) {
-                    fprintf(stderr, "%s\n", audio_decoder_last_error(ctx));
-                    audio_decoder_free(ctx);
-                    return 1;
-                }
-                uint32_t rate = 0, mask = 0;
-                uint8_t ch = 0, bits = 0, valid = 0, fmt = 0;
-                audio_decoder_get_pcm_format(ctx, &rate, &ch, &bits, &valid, &fmt, &mask);
-
-                float buf[4096 * 8];
-                size_t n = 0;
-                while (audio_decoder_read_f32(ctx, buf, sizeof buf / sizeof buf[0], &n)
-                       == AUDIO_DECODER_OK && n > 0) {
-                    fwrite(buf, sizeof(float), n, out);   /* n = 交织元素数，恒为 ch 的整数倍 */
-                }
-
-                uint64_t frames = 0;
-                int32_t known = 0;
-                audio_decoder_get_total_frames(ctx, &frames, &known);  /* known==0 时 frames 未定义 */
-
-                audio_decoder_free(ctx);
-                fclose(out);
-                return 0;
-            }
-
-          链接
-            MSVC : cl main.c audiodec_ffi.dll.lib        （运行时把 audiodec_ffi.dll 放 exe 同目录）
-            MinGW: gcc main.c -L. -l:audiodec_ffi.dll.lib -o app.exe
-
-          语义要点
-            句柄先 audio_decoder_new()，再 open_*；所有 open/read/seek 都是 int32_t 返回码，0 为 OK
-            read_* 返回交织元素数（不是字节、不是帧），恒为声道数整数倍；EOF 返回 OK 且 elems_written = 0
-            位置单位是采样帧：seek / get_position / get_total_frames 都为帧
-            total_frames 必须同时看 known 出参：known == 0 时帧数未定义（无索引 / 不可 seek 流）
-            同一 ctx 不得并发使用、不得跨线程迁移；错误串指针归库所有，禁止 free
-            本包与 tag $tag 的源码一一对应；版本号取自 Cargo.toml，与 tag 一致
-          "@
-          Set-Content -Path "$dir/README.txt" -Value $readme -Encoding utf8
-
-          # 打包 + 校验和（与发行页并列上传，便于校验下载完整性）
+          Copy-Item docs/ffi-usage.txt "$dir/README.txt"
           Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
-          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Set-Content "dist/$name.zip.sha256" -Encoding ascii -NoNewline
-          "version=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Get-ChildItem dist | Format-Table Name, Length
 
-      - name: upload to release
+      - name: checksum + upload
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.version.outputs.ver }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          gh release view "$env:tag" *> $null
-          if ($LASTEXITCODE -ne 0) { gh release create "$env:tag" --title "$env:tag" --generate-notes }
-          gh release upload "$env:tag" "dist/audiodec-$env:version-win64.zip" "dist/audiodec-$env:version-win64.zip.sha256" --clobber
-          gh release view "$env:tag" --json assets --jq '.assets[].name'
+          $zip = "dist/audiodec-$env:VER-win64.zip"
+          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)" |
+            Set-Content "$zip.sha256" -Encoding ascii -NoNewline
+          gh release upload "$env:TAG" $zip "$zip.sha256" --clobber
+
+  linux:
+    name: linux ${{ matrix.arch }}
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-unknown-linux-gnu
+            pkg: ""
+            linker: ""
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            pkg: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: cross toolchain
+        if: matrix.pkg != ''
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ${{ matrix.pkg }}
+      - name: build
+        env:
+          TARGET: ${{ matrix.target }}
+          LINKER: ${{ matrix.linker }}
+        run: |
+          if [ -n "$LINKER" ]; then
+            export "CARGO_TARGET_$(echo "$TARGET" | tr 'a-z-' 'A-Z_')_LINKER=$LINKER"
+          fi
+          cargo build --release -p audiodec-ffi --target "$TARGET"
+      - name: package + upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VER: ${{ needs.version.outputs.ver }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          name="audiodec-$VER-linux-$ARCH"
+          dir="dist/$name"; mkdir -p "$dir"
+          cp "target/$TARGET/release/libaudiodec_ffi.so" "$dir" 2>/dev/null || true
+          cp "target/$TARGET/release/libaudiodec_ffi.a" "$dir" 2>/dev/null || true
+          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cp docs/ffi-usage.txt "$dir/README.txt"
+          (cd dist && zip -qr "$name.zip" "$name")
+          (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
+          gh release upload "$TAG" "dist/$name.zip" "dist/$name.zip.sha256" --clobber
+
+  android:
+    name: android (arm64/armv7/x86_64)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: build
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o dist/jniLibs build --release -p audiodec-ffi
+          find dist/jniLibs -name "*.so" | sort
+      - name: package + upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VER: ${{ needs.version.outputs.ver }}
+        run: |
+          set -euo pipefail
+          name="audiodec-$VER-android"
+          dir="dist/$name"; mkdir -p "$dir"
+          cp -r dist/jniLibs "$dir/"
+          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cat > "$dir/README.txt" <<EOF
+          audiodec $VER — Android 解码引擎（C ABI）
+
+          内容
+            jniLibs/<abi>/libaudiodec_ffi.so   arm64-v8a / armeabi-v7a / x86_64
+            audio_decoder.h                    手写头文件（C11；NDK 编译）
+            NOTICE                 许可：无；MP3 数值表取自 minimp3（CC0）
+
+          接入
+            把 jniLibs/ 整个拷进 Android 工程的 src/main/jniLibs/，用 NDK 编译时
+            #include "audio_decoder.h"，链接 -laudiodec_ffi。
+            Kotlin/Java 侧用 JNI 自行封装（本包不含 JNI 绑定）。
+
+          语义要点
+            read_* 返回交织元素数，恒为声道数整数倍；EOF 返回 OK 且 elems_written = 0
+            位置单位是采样帧；total_frames 必须同时看 known 出参（known==0 时未定义）
+          本包与 tag $TAG 的源码一一对应。
+          EOF
+          (cd dist && zip -qr "$name.zip" "$name")
+          (cd dist && sha256sum "$name.zip" > "$name.zip.sha256")
+          gh release upload "$TAG" "dist/$name.zip" "dist/$name.zip.sha256" --clobber
+
+  macos:
+    name: macos universal (dylib)
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - name: build both arches
+        run: |
+          cargo build --release -p audiodec-ffi --target x86_64-apple-darwin
+          cargo build --release -p audiodec-ffi --target aarch64-apple-darwin
+      - name: lipo + package + upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VER: ${{ needs.version.outputs.ver }}
+        run: |
+          set -euo pipefail
+          name="audiodec-$VER-macos-universal"
+          dir="dist/$name"; mkdir -p "$dir"
+          lipo -create -output "$dir/libaudiodec_ffi.dylib" \
+            target/x86_64-apple-darwin/release/libaudiodec_ffi.dylib \
+            target/aarch64-apple-darwin/release/libaudiodec_ffi.dylib
+          lipo -create -output "$dir/libaudiodec_ffi.a" \
+            target/x86_64-apple-darwin/release/libaudiodec_ffi.a \
+            target/aarch64-apple-darwin/release/libaudiodec_ffi.a
+          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cp docs/ffi-usage.txt "$dir/README.txt"
+          lipo -info "$dir/libaudiodec_ffi.dylib"
+          (cd dist && zip -qr "$name.zip" "$name")
+          (cd dist && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+          gh release upload "$TAG" "dist/$name.zip" "dist/$name.zip.sha256" --clobber
+
+  ios:
+    name: ios static libs
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: build device + simulator
+        run: |
+          cargo build --release -p audiodec-ffi --target aarch64-apple-ios
+          cargo build --release -p audiodec-ffi --target aarch64-apple-ios-sim
+      - name: package + upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VER: ${{ needs.version.outputs.ver }}
+        run: |
+          set -euo pipefail
+          name="audiodec-$VER-ios"
+          dir="dist/$name"; mkdir -p "$dir"
+          cp target/aarch64-apple-ios/release/libaudiodec_ffi.a "$dir/libaudiodec_ffi-device.a"
+          cp target/aarch64-apple-ios-sim/release/libaudiodec_ffi.a "$dir/libaudiodec_ffi-sim-arm64.a"
+          cp include/audio_decoder.h LICENSE-MIT LICENSE-APACHE NOTICE "$dir"
+          cat > "$dir/README.txt" <<EOF
+          audiodec $VER — iOS 静态库（C ABI）
+
+          iOS 不允许动态库作为交付形态，本包只提供静态库：
+            libaudiodec_ffi-device.a    真机 (arm64)
+            libaudiodec_ffi-sim-arm64.a 模拟器 (Apple Silicon)
+
+          接入：把 .a 与 audio_decoder.h 拖进 Xcode，Other Linker Flags 无需额外参数；
+          如需 XCFramework，用 xcodebuild -create-xcframework 自行封装。
+          语义要点同其他平台包。本包与 tag $TAG 的源码一一对应。
+          EOF
+          (cd dist && zip -qr "$name.zip" "$name")
+          (cd dist && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+          gh release upload "$TAG" "dist/$name.zip" "dist/$name.zip.sha256" --clobber
