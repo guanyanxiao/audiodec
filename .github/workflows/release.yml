@@ -69,7 +69,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $name = "audiodec-$env:VER-win64"
-          $dir = "dist/$name"
+          $dir = "dist/stage/$name"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item target/release/audiodec_ffi.dll $dir
           Get-ChildItem target/release -Filter "*audiodec_ffi*.lib" | ForEach-Object { Copy-Item $_.FullName $dir }
@@ -77,7 +77,7 @@ jobs:
           Copy-Item include/audio_decoder.h $dir
           Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE $dir
           Copy-Item docs/ffi-usage.txt "$dir/README.txt"
-          Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
 
       # ② 静态 CRT：C 运行库链进 dll，不依赖 vcruntime140.dll，真正单文件
       - name: build (static CRT)
@@ -94,7 +94,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $name = "audiodec-$env:VER-win64-static-crt"
-          $dir = "dist/$name"
+          $dir = "dist/stage/$name"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item target-static/release/audiodec_ffi.dll $dir
           Get-ChildItem target-static/release -Filter "*audiodec_ffi*.lib" | ForEach-Object { Copy-Item $_.FullName $dir }
@@ -107,7 +107,7 @@ jobs:
             "本包为静态 CRT 构建（-C target-feature=+crt-static）：C 运行库已链进 dll，",
             "不依赖 vcruntime140.dll，可单文件分发。除运行时链接方式外，API 与 win64 包完全相同。"
           )
-          Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
 
       - name: checksum + upload
         shell: pwsh
