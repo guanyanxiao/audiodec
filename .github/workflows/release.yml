@@ -14,6 +14,11 @@ on:
         description: "已存在的 tag（如 v1.0.0）"
         required: true
         type: string
+      only:
+        description: "只跑哪些平台：all / windows / linux / android / macos / ios（逗号分隔）"
+        required: false
+        default: all
+        type: string
   push:
     tags:
       - "v*"
@@ -45,16 +50,19 @@ jobs:
           echo "源码与 $TAG 一致（代码目录无差异）"
 
   windows:
-    name: windows x64 (dll)
+    name: windows x64 (dll, 动态 + 静态 CRT)
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'windows')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
+      # ① 动态 CRT：体积小，依赖系统 vcruntime140.dll（Win10+ 一般自带）
       - run: cargo build --release -p audiodec-ffi
         shell: pwsh
 
-      - name: assemble
+      - name: assemble (dynamic CRT)
         shell: pwsh
         env:
           VER: ${{ needs.version.outputs.ver }}
@@ -71,6 +79,36 @@ jobs:
           Copy-Item docs/ffi-usage.txt "$dir/README.txt"
           Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
 
+      # ② 静态 CRT：C 运行库链进 dll，不依赖 vcruntime140.dll，真正单文件
+      - name: build (static CRT)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_DIR: target-static
+        run: cargo build --release -p audiodec-ffi
+
+      - name: assemble (static CRT)
+        shell: pwsh
+        env:
+          VER: ${{ needs.version.outputs.ver }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "audiodec-$env:VER-win64-static-crt"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item target-static/release/audiodec_ffi.dll $dir
+          Get-ChildItem target-static/release -Filter "*audiodec_ffi*.lib" | ForEach-Object { Copy-Item $_.FullName $dir }
+          Copy-Item include/audio_decoder.h $dir
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, NOTICE $dir
+          Copy-Item docs/ffi-usage.txt "$dir/README.txt"
+          Add-Content "$dir/README.txt" -Encoding utf8 -Value @(
+            "",
+            "---",
+            "本包为静态 CRT 构建（-C target-feature=+crt-static）：C 运行库已链进 dll，",
+            "不依赖 vcruntime140.dll，可单文件分发。除运行时链接方式外，API 与 win64 包完全相同。"
+          )
+          Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+
       - name: checksum + upload
         shell: pwsh
         env:
@@ -78,14 +116,17 @@ jobs:
           VER: ${{ needs.version.outputs.ver }}
         run: |
           $ErrorActionPreference = "Stop"
-          $zip = "dist/audiodec-$env:VER-win64.zip"
-          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)" |
-            Set-Content "$zip.sha256" -Encoding ascii -NoNewline
-          gh release upload "$env:TAG" $zip "$zip.sha256" --clobber
+          foreach ($n in @("audiodec-$env:VER-win64", "audiodec-$env:VER-win64-static-crt")) {
+            $zip = "dist/$n.zip"
+            "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $n.zip" |
+              Set-Content "$zip.sha256" -Encoding ascii -NoNewline
+            gh release upload "$env:TAG" $zip "$zip.sha256" --clobber
+          }
 
   linux:
     name: linux ${{ matrix.arch }}
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'linux')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -138,6 +179,7 @@ jobs:
   android:
     name: android (arm64/armv7/x86_64)
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'android')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -172,6 +214,7 @@ jobs:
   macos:
     name: macos universal (dylib)
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'macos')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -207,6 +250,7 @@ jobs:
   ios:
     name: ios static libs
     needs: version
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || contains(inputs.only, 'ios')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
