@@ -58,6 +58,20 @@ jobs:
       - name: abi-check
         run: cargo run -q -p xtask -- abi-check
 
+  # docs/03 第八编 8.2：G4 累计 fuzz 计时的复算。账本是人手追加的，
+  # 这里只重算秒数列，并与最新“G4 累计快照”交叉校验；判定取两者较小值（≥72 CPU 小时）。
+  # PR 的 fuzz smoke 与本地 ad-hoc 不计入，这是 8.2 写死的口径。
+  fuzz-budget:
+    name: fuzz budget (G4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - name: fuzz-budget
+        run: cargo run -q -p xtask -- fuzz-budget
+
   # docs/09 C-27：MP3 默认 bit-exact，零容差。样本与基线清单在 fuzz/seeds/mp3_decode/
   mp3-bitexact:
     name: mp3 bit-exact (C-27)
@@ -71,7 +85,7 @@ jobs:
         run: cargo run -q -p audiodec --example mp3bitexact -- fuzz/seeds/mp3_decode
 
   # docs/03 第七编：基准素材确定性生成 + criterion 跑一遍。
-  # 只留基线、不设阈值 —— G6 的达标判定只认主基线机型（i5-8250U）跑出的数字（00 第二编 G6）。
+  # 只留基线、不设阈值 —— G6 的达标判定只认主基线机型（AMD Ryzen 5 3500U，03 第一编）跑出的数字（00 第二编 G6）。
   bench-smoke:
     name: bench smoke (baseline only)
     runs-on: ubuntu-latest

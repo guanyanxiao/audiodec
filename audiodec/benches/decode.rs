@@ -4,7 +4,7 @@
 //! FLAC/MP3/AAC 用仓库内既有的小样本（单文件 <1MB，符合 03 9.2 入库规则）。
 //!
 //! 结果归档：`cargo run -q -p xtask -- bench-report` → `bench_results/<cpu>-<date>.json`。
-//! 本轮只做"存基线"，不设阈值；G6 的达标判定只认主基线机型（i5-8250U）跑出来的数字。
+//! 本轮只做"存基线"，不设阈值；G6 的达标判定只认主基线机型（AMD Ryzen 5 3500U，03 第一编）跑出来的数字。
 
 use std::path::{Path, PathBuf};
 

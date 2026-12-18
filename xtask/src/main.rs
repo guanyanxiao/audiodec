@@ -1,17 +1,19 @@
 //! 构建期工具：`abi-check`（00 第二编 G2、04 第八编）、`gen-assets`（03 7.1、C-15）、
-//! `bench-report`（03 7.3）。
+//! `bench-report`（03 7.3）、`fuzz-budget`（03 8.2）。
 //!
 //! 用法：
 //! ```text
 //! cargo run -q -p xtask -- abi-check
 //! cargo run -q -p xtask -- gen-assets
 //! cargo run -q -p xtask -- bench-report
+//! cargo run -q -p xtask -- fuzz-budget
 //! ```
 //!
 //! 该工具**不是库的依赖**：没有任何 crate 依赖它，它只在开发机与 CI 里被调用。
 
 mod assets;
 mod bench;
+mod fuzz;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -51,8 +53,18 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::from(2)
             }
         },
+        Some("fuzz-budget") => match fuzz::run() {
+            Ok(true) => std::process::ExitCode::SUCCESS,
+            Ok(false) => std::process::ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("fuzz-budget 无法完成：{err}");
+                std::process::ExitCode::from(2)
+            }
+        },
         _ => {
-            eprintln!("用法：cargo run -q -p xtask -- <abi-check|gen-assets|bench-report>");
+            eprintln!(
+                "用法：cargo run -q -p xtask -- <abi-check|gen-assets|bench-report|fuzz-budget>"
+            );
             std::process::ExitCode::from(2)
         }
     }

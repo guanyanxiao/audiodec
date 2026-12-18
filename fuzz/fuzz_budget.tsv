@@ -1,5 +1,6 @@
 # fuzz 计时账本（04 第八编口径：只记真实运行时长，单位秒）
-# 计入规则（03 8.2 v1.5）：只计夜间 job 的完整分片；PR 的 fuzz smoke 与本地 ad-hoc 跑量一律不计
+# 计入规则（03 8.2 v1.6）：只计夜间 job 的完整分片；PR 的 fuzz smoke 与本地 ad-hoc 跑量一律不计
+# 求和/判定：cargo run -q -p xtask -- fuzz-budget（不计 `合计` 行与 `全项目` 行；与最新“G4 累计快照”取小）
 # 日期	目标	执行环境	秒数	结论
 2026-12-16	wav_decode	本地 fuzz_smoke（确定性变异，非 libFuzzer）	0	25k 变异用例通过，未计入 1 CPU 小时预算
 2026-12-16	wav_decode	云主机 Linux nightly-2026-12-15，4 进程并行段一	2400	约 600s/进程，容器重启中断；无 crash、无 artifact，不计入的仅为被截断的尾部
