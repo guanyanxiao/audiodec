@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.42
+**版本**：v1.43
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.43 | 2026-12-20 | 第十编（新增 T116）；T115 指向 v4 | T116：`id3v2_len` footer flag 无版本门控（v2.3 experimental 位 0x10 被多加 10 字节），随 C-52 修 | 千问外部审查 #13；`decoders/mp3/frame.rs:220-238` 读码 |
 | v1.42 | 2026-12-20 | T115（1.2.0 已发布影响补记） | T115 加「1.2.0 二进制带假阳性 → release-notes Known issue，1.3.0 移除」；指向 C-51 草案 v3 | DeepSeek 外部审查 #1；`release-notes/v1.2.0.md` Known issue |
 | v1.41 | 2026-12-20 | 第十编（新增 T115）；T112 收窄 | T115：`mdhd.timescale == 2 ×` ASC 采样率单独即拒会假阳性（合法 AAC-LC 22,050 + timescale 44,100），待 C-51 v2 签字后改「不单独拒、须带内或首帧预扫佐证」；T112 下加收窄句 | 项目所有者 2026-12-20 回执；`decoders/mp4/track.rs` 读码；09 C-51 草案 v2 |
 | v1.40 | 2026-12-20 | 第十编 T114（覆盖面补强） | T114 补：5 个 fuzz target 全有 `classified()` 白名单（含不在 CI four-smoke 内的 `mp3_decode`）；检测手段补齐 flac/wav/mp3 三条 `-runs=500` 实测（555 次/8 s、500 次/0 s、567 次/3 s）；写明 09 C-50 门禁补记为裁定落点、互引编号 | 项目所有者 2026-12-20「T114 补强」要求；本地实测 `CARGO_NET_OFFLINE=true cargo +nightly fuzz run` |
@@ -996,10 +997,17 @@
 - 必守：新增 `DecodeError`/`Format` 变体时按 05 T113 的"全局动作"清单走（`as_str`、FFI `map_decode`、examples、benches、fuzz 两个 target 的 `classified()` 与 `match`），并**同一笔完成**；07 6.3 自查清单已列上述两条命令。
 - 证据：CI `50635051971`（第 3 步）、`50635453782`（第 4 步）、`50635481375`（第 5 步）三轮 `failure`，均只红在 fuzz smoke；修复随第 6 步 `d27bc19` 进仓后，`50636540105` 14 个 job 全绿。红灯留史、未 amend。
 
-### T115 `mdhd.timescale == 2 × ASC 采样率` 单独即拒会假阳性（待修，C-51 草案 v3） `[I]`
+### T115 `mdhd.timescale == 2 × ASC 采样率` 单独即拒会假阳性（待修，C-51 草案 v4） `[I]`
 
 - 现象：1.2.0 的 `decoders/mp4/track.rs`（`Mp4AudioTrack::parse`）在 `timescale == sample_rate.saturating_mul(2)` 时直接 `HeAacUnsupported`（T112 的写法）。合法的 **AAC-LC 22,050 Hz** 文件若把 `mdhd.timescale` 写成 44,100（timescale 是任意时间单位，不等于采样率合法）会被误判成 HE-AAC 拒收。
 - 证据：读码即得（三分支：`timescale != sample_rate` 且 `== 2×` → `HeAacUnsupported`；其余不等 → `Unsupported`）；`he.mp4`（44,100 / 22,050）是真阳性。实测见 09 C-51 草案 v2 §四 #3。
-- 修改方向（待 C-51 v3 签字）：不单独据此拒；须带内 0x0D/0x0E 或 `open` 首帧预扫佐证；负例用例「AAC-LC 22,050 + timescale 44,100 不得拒」必须进 `tests/mp4.rs`。
+- 修改方向（待 C-51 v4 签字）：不单独据此拒；须带内 0x0D/0x0E 或 `open` 首帧预扫佐证；负例用例「AAC-LC 22,050 + timescale 44,100 不得拒」必须进 `tests/mp4.rs`。
 - **已发布影响（外部审查 #1 采纳）**：1.2.0 二进制（tag `bd9968e`）带此假阳性 → 已写进 `release-notes/v1.2.0.md` 的 Known issue（1.3.0 移除）。
 - 必守：容器时钟只做"可疑标记"，不得单独裁定编解码。
+
+### T116 `id3v2_len` 把 v2.3 的 experimental 标志位（0x10）误当 v2.4 footer 多加 10 字节（待修，C-52 草案） `[I]`
+
+- 现象：`decoders/mp3/frame.rs:220` 的 `id3v2_len` 在 `head[5] & 0x10 != 0` 时无条件 `total += 10`，没有 `major == 4` 门控。ID3v2.3 的 flags bit4（0x10）是 experimental indicator、不是 footer；带该标志的 v2.3 标签会被多跳 10 字节，跳过落点错位 → probe 失败/误判。
+- 证据：读码即得（`frame.rs:232`）；ID3v2.4 §3.1 footer flag 才是 0x10。起草 C-52 时由千问外部审查 #13 指出。
+- 修改方向（随 C-52 实现）：footer 判断改成 `major == 4 && (flags & 0x10) != 0`；补一条 v2.3 + 0x10 标志的负例（不得加 footer 长度）；MP3 既有用例共用该函数，改完跑全套 mp3 测试。
+- 必守：ID3 版本相关的位语义必须带版本门控，不能跨版本复用同一 bit。
