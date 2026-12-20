@@ -589,6 +589,59 @@ fn mp4_aac_decoder_trims_priming_and_counts_frames() {
     assert_eq!(dec.get_position(), 88_200);
 }
 
+/// 把唯一一处 `elst` 的 `media_time` 改成给定值（用于"有/无 priming"对照）。
+fn patch_media_time(data: &[u8], media_time: i32) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let at = out
+        .windows(4)
+        .position(|w| w == b"elst")
+        .expect("夹具必须带 elst");
+    // 盒头 size(4) + `elst`(4) + ver/flags(4) + entry_count(4) + segment_duration(4)
+    // → `media_time` 在 `elst` 之后第 16 字节。
+    let field = at + 16;
+    out[field..field + 4].copy_from_slice(&media_time.to_be_bytes());
+    out
+}
+
+#[test]
+fn aac_priming_trim_shifts_pcm_by_exactly_1024_frames() {
+    // 有 `elst`（media_time = 1024，真实 b.m4a）与改成 0 的同一条流：
+    // 两者解出的 PCM 必须只差"开头 1024 帧"，即不裁时多出来的正是 priming。
+    let patched = patch_media_time(B_M4A, 0);
+    let mut trimmed = Mp4AacDecoder::new();
+    trimmed
+        .open(Box::new(bytes(B_M4A)))
+        .expect("b.m4a 必须能打开");
+    let mut raw = Mp4AacDecoder::new();
+    raw.open(Box::new(bytes(&patched)))
+        .expect("media_time=0 的同一条流必须能打开");
+    assert_eq!(trimmed.get_total_frames(), Some(88_200));
+    assert_eq!(raw.get_total_frames(), Some(89_224));
+
+    let read_all = |dec: &mut Mp4AacDecoder| -> Vec<i32> {
+        let mut v = Vec::new();
+        let mut buf = [0i32; 8 * 1024];
+        loop {
+            let n = dec.read_i32(&mut buf).expect("解码失败");
+            if n == 0 {
+                return v;
+            }
+            v.extend_from_slice(&buf[..n]);
+        }
+    };
+    let a = read_all(&mut trimmed);
+    let b = read_all(&mut raw);
+    assert_eq!(a.len(), 88_200 * 2);
+    assert_eq!(b.len(), 89_224 * 2);
+    let head = 1024 * 2;
+    assert_ne!(
+        &b[..head],
+        &a[..head],
+        "前 1024 帧必须是 priming（裁与不裁不能相同）"
+    );
+    assert_eq!(&b[head..], &a[..], "不裁时仅开头多 1024 帧，其后逐样本相同");
+}
+
 // ---------- 探测层（09 C-50 第 9 项） ----------
 
 /// 不可 seek 的流：`peek` 也不支持，只能靠 8 KB 窗口判据走。
