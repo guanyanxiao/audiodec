@@ -18,7 +18,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 | WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE；RIFX 大端；RF64/BW64；ALaw/µLaw | 完整 | ADPCM、MP3-in-WAV、RIFX 下的 EXTENSIBLE |
 | FLAC | 原生 FLAC（RFC 9639） | 完整 | Ogg-FLAC、bps > 32 |
 | MP3 | MPEG-1/2/2.5 **Layer III** | 解码完整（bit-exact 对拍）+ 统一入口/FFI 已接 + **采样精确 `seek`**（位储器预热）+ **坏帧重同步**（≤64 KiB 内重找同步字）+ Xing/Info/**VBRI** 索引帧整帧跳过 + **free-format**（帧长按同步字间距探测，C-47） | Layer I/II；无 Xing/VBRI 时不给时长 |
-| AAC | ADTS / **LC profile**（ADIF 不支持，见 09 C-40） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **探测层与统一入口已接**（两帧头判据见 05 T93；`AacDecoder` 实现 `Decoder`，FFI 可开） | SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装；单帧流与 ADIF 探测不出 |
+| AAC | ADTS / **LATM·LOAS** / **LC profile**（ADIF 不支持，见 09 C-40） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ LOAS 切帧（`StreamMuxConfig` 单节目单层 CBR，payload 按位重对齐，C-48）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **探测层与统一入口已接**（ADTS 两帧头判据见 05 T93，LATM 三判据见 C-48） | SBR/PS（HE-AAC）、MP4 封装、多节目/多层/CRC 的 LATM；单帧流与 ADIF 探测不出 |
 
 ## 已知限制（必须提前知道）
 

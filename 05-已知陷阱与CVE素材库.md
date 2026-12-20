@@ -878,3 +878,18 @@
 ---
 
 本素材库为活文档：**只增不减**。任何 T 编号对应的行为在实现中被触发，即为缺陷（01 第十编）。
+
+### T105 LATM 的 payload 不做字节对齐：把"长度信息"当字节边界，帧长永远对不上 `[V]`
+
+- 现象：按"配置在字节边界结束、payload 紧跟"的想当然模型去写解析器时，每帧算出的 `PayloadLengthInfo` 之和都与 `audioMuxLengthBytes` 差几个字节到上百字节（首帧 341 B 体算成 257 B、第 2 帧 359 B 体算成 180 B），而且"payload 起点是否 8 的倍数"这一问根本没有答案——45 bit 配置之后就是 2 字节长度信息，再往后是 333 字节 payload，起点落在第 61 bit。
+- 成因（三处假设同时错）：
+  1. **payload 不做对齐**。ISO/IEC 14496-3 的 `PayloadMux()` 是裸比特串；ffmpeg `libavformat/latmenc.c` 的注释写得直白：`/* The LATM payload is written unaligned */`，并把 AAC 帧按 `copy_bits()` 逐位搬到当前位偏移处。任何"补零到字节边界"的直觉都不成立（反过来，若某个 muxer 真这么补零，本库按规范读会解错——这是有意的严格口径，不猜）。
+  2. **`PayloadLengthInfo` 是 255 续的长格式**：`for (i = 0; i <= pkt->size-255; i+=255) put_bits(8, 255); put_bits(8, pkt->size-i)`。所以"首字节就是长度"只在 <255 时成立。
+  3. **配置会周期性重发**。`smc-interval` 默认 `0x14`＝每 20 帧一次 `StreamMuxConfig`，所以流里第 0/20/40 帧的 `useSameStreamMux` 是 0，其余是 1。把它当"配置只能出现一次"会把正常文件判成畸形。
+- 诊断路径（可复用）：先用"帧长 = 3 + `audioMuxLengthBytes`"把整条流切开，**只看是否能每步都落在 `0x56 0xE?` 上**来确认切分正确（44 次连续命中，不可能是巧合）；再用"头字节数 + 长度信息字节数 + payload 字节数 = `audioMuxLengthBytes`"这一条恒等式反推位偏移，几次试算后锁定 45/17 bit 两个真实起点。
+- 处置（09 C-48）：`Frame.payload_bit` 保留位精度；`decode_current` 发现非 8 倍数就按位左移进 `shift` 中转缓冲（`open()` 一次预留 8 KiB，运行期零分配），再交给 `raw_data_block` 解析器。校验侧只允许"payload 之后 <8 bit 的末字节填充"，多出整字节即 `InvalidData`。
+- 实测：44.1k/2ch/128k 的 LATM 解出 46,080 帧（368,640 B），与 ffmpeg 等长、最大样本差 4.470e-08；三组参数 SNR 135.95–136.29 dB；用 ADTS 样本重封装成 LATM（配置重发周期 20/0/1）解出结果与 ADTS **逐位相同**。
+- 必守：容器层"payload 从哪一位开始"必须用**位**而不是字节表达。凡是想用 `payload = &buf[start..]` 一把切的地方，先问一句"这段码流有没有规定对齐"；`PayloadLengthInfo`、`StreamMuxConfig` 这类"看起来像字节数组"的结构，一律按位流读。
+- 必守：拿到真实编码器产物后，先用"切分是否每步都落在同步字上"证明切分对，再谈内容对；否则后面所有对拍都在验证一个错误的前提（本轮就是先错模型、后靠 ffmpeg 源码才纠正）。
+- 关联：`audiodec-core/src/decoders/aac/{latm.rs,decoder.rs}`、`tests/aac.rs::latm_*`、`tools/aacref/run_latm.sh`。
+

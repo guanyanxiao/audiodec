@@ -8,6 +8,7 @@ use alloc::vec;
 use crate::decoders::aac::adts::{
     parse_header as parse_adts_header, HEADER_LEN as ADTS_HEADER_LEN,
 };
+use crate::decoders::aac::latm;
 use crate::decoders::mp3::{id3v2_len, parse_header, ID3_MAX_TAG};
 use crate::error::DecodeError;
 use crate::source::{AudioSource, SeekFrom};
@@ -73,7 +74,9 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
             match probe_mpeg_audio(src, head) {
                 Ok(fmt) => Ok(fmt),
                 // ID3 前缀只由 MP3 判据处理：标签损坏就明确拒绝，不再猜 AAC。
-                Err(DecodeError::Unsupported) if head.get(..3) != Some(b"ID3") => probe_adts(src),
+                Err(DecodeError::Unsupported) if head.get(..3) != Some(b"ID3") => {
+                    probe_adts(src).or_else(|_| probe_latm(src))
+                }
                 Err(e) => Err(e),
             }
         }
@@ -154,4 +157,34 @@ fn probe_adts(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
         Ok(_) => Ok(Format::Aac),
         Err(_) => Err(DecodeError::Unsupported),
     }
+}
+
+/// LATM/LOAS 判据（09 C-48）：LOAS 同步字 + 首帧自带 `StreamMuxConfig` + 第二帧也是 LOAS。
+///
+/// 只认同步字（`0x56 0xE?`）会把随机字节里的一处巧合判成 LATM，故必须叠加三项：
+/// 首帧帧体能解析出 `StreamMuxConfig`，且按其 `audioMuxLengthBytes` 定位到的第二帧
+/// 仍是合法 LOAS 头。
+fn probe_latm(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
+    let mut buf = vec![0u8; PROBE_WINDOW];
+    let got = src.peek(&mut buf).map_err(DecodeError::from_source)?;
+    let win = buf.get(..got).ok_or(DecodeError::Internal)?;
+    let Ok(first) = latm::parse_header(win) else {
+        return Err(DecodeError::Unsupported);
+    };
+    let Some(body) = win.get(latm::HEADER_LEN..first.frame_len) else {
+        return Err(DecodeError::Unsupported);
+    };
+    match latm::parse_audio_mux_element(body, None) {
+        Ok(el) if el.config.is_some() => {}
+        _ => return Err(DecodeError::Unsupported),
+    }
+    let Some(second) = win.get(first.frame_len..) else {
+        return Err(DecodeError::Unsupported);
+    };
+    if second.len() < latm::HEADER_LEN {
+        return Err(DecodeError::Unsupported);
+    }
+    latm::parse_header(second)
+        .map(|_| Format::Aac)
+        .map_err(|_| DecodeError::Unsupported)
 }

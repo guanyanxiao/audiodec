@@ -1592,3 +1592,208 @@ fn decoder_seek_is_exact_on_every_real_sample() {
         }
     }
 }
+
+// ---- LATM/LOAS 容器（09 C-48）----
+
+/// 复用上面的 `BitWriter`：LATM 的 payload 不做字节对齐，只能按 8 位一遍搬。
+fn put_bytes_unaligned(w: &mut BitWriter, b: &[u8]) {
+    for &x in b {
+        w.write(u32::from(x), 8);
+    }
+}
+
+/// 往 bit writer 里写一个 `StreamMuxConfig`（单节目单层 CBR，AAC-LC）。
+fn put_config(w: &mut BitWriter, sampling_index: u8, channel_config: u8, num_program: u32) {
+    w.write(0, 1); // useSameStreamMux
+    w.write(0, 1); // audioMuxVersion
+    w.write(1, 1); // allStreamsSameTimeFraming
+    w.write(0, 6); // numSubFrames
+    w.write(num_program, 4); // numProgram
+    w.write(0, 3); // numLayer
+    w.write(2, 5); // audioObjectType = LC
+    w.write(u32::from(sampling_index), 4);
+    w.write(u32::from(channel_config), 4);
+    w.write(0, 1); // frameLengthFlag
+    w.write(0, 1); // dependsOnCoreCoder
+    w.write(0, 1); // extensionFlag
+    w.write(0, 3); // frameLengthType = 0（CBR）
+    w.write(0xFF, 8); // latmBufferFullness
+    w.write(0, 1); // otherDataPresent
+    w.write(0, 1); // crcCheckPresent
+}
+
+/// 往 bit writer 里写 `PayloadLengthInfo`（255 续）。
+fn put_payload_len(w: &mut BitWriter, len: usize) {
+    let mut left = len;
+    while left >= 255 {
+        w.write(255, 8);
+        left -= 255;
+    }
+    w.write(u32::try_from(left).expect("<255"), 8);
+}
+
+/// 把 ADTS 流重封装成 LOAS/LATM：每 `smc_interval` 帧重发一次配置（0 = 只在首帧）。
+///
+/// payload 紧接 `PayloadLengthInfo`、**不补对齐位**（规范如此，ffmpeg 也如此，09 C-48）。
+fn adts_to_latm(adts: &[u8], smc_interval: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let frames = AdtsFrames::new(adts).expect("ADTS 切帧");
+    for (n, (at, hdr)) in frames.enumerate() {
+        let payload = adts
+            .get(at + hdr.header_len()..at + hdr.frame_len)
+            .expect("payload");
+        let mut w = BitWriter::new();
+        if smc_interval == 0 || n % smc_interval == 0 {
+            put_config(&mut w, hdr.sampling_index, hdr.channel_config, 0);
+        } else {
+            w.write(1, 1); // useSameStreamMux
+        }
+        put_payload_len(&mut w, payload.len());
+        put_bytes_unaligned(&mut w, payload);
+        let body = w.finish();
+        assert!(body.len() < (1 << 13), "帧体超 13 位长度上限");
+        out.push(0x56);
+        out.push(0xE0 | ((body.len() >> 8) as u8 & 0x1F));
+        out.push((body.len() & 0xFF) as u8);
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+/// 逐帧起点（按 LOAS 头走）。
+fn latm_frame_starts(data: &[u8]) -> Vec<usize> {
+    let mut v = Vec::new();
+    let mut at = 0usize;
+    while let Some(rest) = data.get(at..) {
+        let Ok(hdr) = audiodec_core::decoders::aac::latm::parse_header(rest) else {
+            break;
+        };
+        v.push(at);
+        at += hdr.frame_len;
+    }
+    v
+}
+
+fn read_all_f32(dec: &mut AacDecoder) -> (Vec<f32>, Option<DecodeError>) {
+    let mut out = Vec::new();
+    let mut buf = vec![0.0f32; 4096];
+    loop {
+        match dec.read_f32(&mut buf) {
+            Ok(0) => return (out, None),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) => return (out, Some(e)),
+        }
+    }
+}
+
+#[test]
+fn latm_decodes_identically_to_adts() {
+    let expect = direct_pcm(S_44K_128K);
+    // 间隔 20 = ffmpeg 的默认重发周期；0 = 只在首帧；1 = 每帧都发。
+    for interval in [20usize, 0, 1] {
+        let latm = adts_to_latm(S_44K_128K, interval);
+        let mut dec = open_aac(&latm);
+        let fmt = dec.get_pcm_format();
+        assert_eq!(fmt.sample_rate, 44_100);
+        assert_eq!(fmt.channels, 2);
+        let (got, err) = read_all_f32(&mut dec);
+        assert!(err.is_none(), "间隔 {interval}：{err:?}");
+        assert_eq!(got.len(), expect.len(), "间隔 {interval}：样点数");
+        assert_eq!(got, expect, "间隔 {interval}：必须与 ADTS 逐位相同");
+    }
+}
+
+#[test]
+fn latm_probe_recognises_stream() {
+    let latm = adts_to_latm(S_44K_128K, 20);
+    let mut src = BytesSource::new(std::sync::Arc::from(latm));
+    assert_eq!(probe(&mut src).expect("probe"), Format::Aac);
+    // 只有一处同步字巧合、后文不成帧的必须判据不足
+    let mut junk = vec![0u8; 32];
+    junk[3] = 0x56;
+    junk[4] = 0xE0;
+    let mut src = BytesSource::new(std::sync::Arc::from(junk));
+    assert!(probe(&mut src).is_err(), "单个同步字不算 LATM");
+}
+
+#[test]
+fn latm_seek_matches_sequential() {
+    let latm = adts_to_latm(S_44K_128K, 20);
+    let expect = direct_pcm(S_44K_128K);
+    let mut dec = open_aac(&latm);
+    assert_eq!(dec.seek(3000).expect("seek"), 3000);
+    let mut got = vec![0.0f32; 2 * 1024];
+    let n = dec.read_f32(&mut got).expect("read");
+    assert_eq!(got[..n], expect[3000 * 2..3000 * 2 + n]);
+    // 回退要求可 seek：字节源可以，重新从起点解析
+    assert_eq!(dec.seek(0).expect("rewind"), 0);
+    let mut head = vec![0.0f32; 2 * 1024];
+    assert_eq!(dec.read_f32(&mut head).expect("read"), head.len());
+    assert_eq!(head, expect[..2 * 1024]);
+}
+
+#[test]
+fn latm_on_stream_source_forward_only() {
+    let mut rest = adts_to_latm(S_44K_128K, 20);
+    let src = audiodec_core::StreamSource::new(Box::new(move |buf: &mut [u8]| {
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        rest.drain(..n);
+        Ok(n)
+    }));
+    let mut dec = AacDecoder::new();
+    dec.open(Box::new(src)).expect("打开流");
+    let mut buf = vec![0.0f32; 4096];
+    assert!(dec.read_f32(&mut buf).expect("读") > 0);
+    assert_eq!(dec.seek(0), Err(DecodeError::Unsupported));
+    assert!(dec.seek(9000).expect("前向 seek") >= 9000);
+}
+
+#[test]
+fn latm_truncated_tail_ends_cleanly() {
+    let latm = adts_to_latm(S_44K_128K, 20);
+    let cut = latm.len() - 5;
+    let mut dec = open_aac(latm.get(..cut).expect("截断"));
+    let (got, err) = read_all_f32(&mut dec);
+    assert!(err.is_none(), "尾部截断不报错：{err:?}");
+    assert!(!got.is_empty());
+    assert!(got.len() < direct_pcm(S_44K_128K).len(), "最后一帧应被丢弃");
+}
+
+#[test]
+fn latm_config_change_mid_stream_rejected() {
+    let a = adts_to_latm(S_44K_128K, 20);
+    let b = adts_to_latm(S_48K_256K, 20);
+    let starts = latm_frame_starts(&a);
+    let cut = starts.get(5).copied().expect("至少 6 帧");
+    let mut spliced = a.get(..cut).expect("切点").to_vec();
+    spliced.extend_from_slice(&b);
+    let mut dec = open_aac(&spliced);
+    let (got, err) = read_all_f32(&mut dec);
+    assert!(!got.is_empty(), "拼接前的帧照常交付");
+    assert_eq!(
+        err,
+        Some(DecodeError::Unsupported),
+        "中途换配置必须明确拒绝"
+    );
+}
+
+#[test]
+fn latm_multi_program_rejected() {
+    let mut w = BitWriter::new();
+    put_config(&mut w, 4, 2, 1); // numProgram = 1
+    put_payload_len(&mut w, 4);
+    put_bytes_unaligned(&mut w, &[0x00, 0x00, 0x00, 0x00]);
+    let body = w.finish();
+    let mut stream = vec![
+        0x56,
+        0xE0 | ((body.len() >> 8) as u8 & 0x1F),
+        (body.len() & 0xFF) as u8,
+    ];
+    stream.extend_from_slice(&body);
+    let mut dec = AacDecoder::new();
+    let err = dec
+        .open(Box::new(BytesSource::new(std::sync::Arc::from(stream))))
+        .err();
+    assert_eq!(err, Some(DecodeError::Unsupported));
+}

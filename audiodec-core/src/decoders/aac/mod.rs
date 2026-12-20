@@ -10,6 +10,7 @@ pub mod hufftab_sf;
 pub mod hufftab_spec;
 pub mod ics;
 pub mod imdct;
+pub mod latm;
 pub mod pns;
 pub mod pow43;
 pub mod pulse;

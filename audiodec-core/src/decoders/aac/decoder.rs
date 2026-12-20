@@ -1,4 +1,4 @@
-//! L4 适配层：把 ADTS 切帧 + LC 整帧解码包装成 [`Decoder`]（00 第五编 M3.5）。
+//! L4 适配层：把 ADTS / LOAS 切帧 + LC 整帧解码包装成 [`Decoder`]（00 第五编 M3.5、09 C-48）。
 //!
 //! 内存口径按 03 第二/三编：常驻只有一个 128KB 预读缓冲加一帧 PCM 暂存，
 //! `read_*` 不分配；`open()` 用 `AdtsFrames` 走一次 64KiB 前导扫描（09 C-30 第 10 项），
@@ -6,6 +6,11 @@
 //!
 //! 已知边界（不在本层偷偷兜底）：
 //! - 只解 LC；`raw_blocks != 0`（一帧多块）与 3 声道及以上一律 `Unsupported`；
+//! - 容器按起始字节自动判定：`0x56 0xE?` 走 LOAS/LATM，否则走 ADTS；两套容器共用
+//!   `Frame` 抽象与后续全部逻辑；
+//! - LATM 的 payload 不做字节对齐（`PayloadMux()` 是裸比特串），需按位重对齐到
+//!   `shift` 中转缓冲再解析（05 T105）；`StreamMuxConfig` 可在流中重复出现，
+//!   重复出现时必须与首帧一致，变了即 `Unsupported`；
 //! - ADTS 无索引，`get_total_frames()` 返回 `None`（与 MP3 无 Xing 时同口径）；
 //! - 尾部不足一整帧按流结束处理，不补静音、不报错（截断录音可播）；
 //! - 非可 seek 的源只能前向 seek，回退返回 `Unsupported`；
@@ -17,8 +22,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::convert::{CastFrom, PcmF32};
-use crate::decoders::aac::adts::{parse_header, AdtsFrames, AdtsHeader, HEADER_LEN, LEAD_IN_SCAN};
+use crate::decoders::aac::adts::{parse_header, AdtsFrames, HEADER_LEN, LEAD_IN_SCAN};
 use crate::decoders::aac::frame::{FrameDecoder, FRAME_SAMPLES};
+use crate::decoders::aac::latm;
 use crate::decoders::Decoder;
 use crate::error::DecodeError;
 use crate::format::{DecoderState, PcmFormat, SampleFormat};
@@ -47,6 +53,32 @@ pub struct AacDecoder {
     cursor: usize,
     /// 已交付到的采样帧号（= `frame_start + cursor`）。
     pos: u64,
+    /// 容器类型（`open()` 按起始字节判定，之后整条流不变）。
+    container: Container,
+    /// 当前生效的 LATM 配置（`StreamMuxConfig`）；ADTS 流恒为 `None`。
+    latm: Option<latm::MuxConfig>,
+    /// LATM 位重对齐中转缓冲（容量按帧上限一次性预留）。
+    shift: Vec<u8>,
+}
+
+/// 容器类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    /// ADTS（`0xFFF` 同步字 + 7/9 字节头）。
+    Adts,
+    /// LOAS/LATM（`0x2B7` 同步字 + `AudioMuxElement`）。
+    Latm,
+}
+
+/// 一帧在预读缓冲里的位置（两种容器统一成同一形态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    /// 整帧字节数（含头）。
+    total_len: usize,
+    /// payload 起点的**位**偏移（相对缓冲头部）。
+    payload_bit: usize,
+    /// payload 字节数。
+    payload_len: usize,
 }
 
 impl Default for AacDecoder {
@@ -71,6 +103,9 @@ impl AacDecoder {
             frame_frames: 0,
             cursor: 0,
             pos: 0,
+            container: Container::Adts,
+            latm: None,
+            shift: Vec::new(),
         }
     }
 
@@ -121,19 +156,19 @@ impl AacDecoder {
         let filled = self.filled;
         let mut found = None;
         for at in 1..filled {
-            let Some(b0) = self.buf.get(at).copied() else {
+            let Some(rest) = self.buf.get(at..filled) else {
                 break;
             };
-            let Some(b1) = self.buf.get(at + 1).copied() else {
-                break;
-            };
-            if b0 == 0xFF && b1 & 0xF6 == 0xF0 {
-                if let Some(rest) = self.buf.get(at..filled) {
-                    if parse_header(rest).is_ok() {
-                        found = Some(at);
-                        break;
-                    }
+            let ok = match self.container {
+                Container::Adts => {
+                    matches!(rest.get(..2), Some([0xFF, b]) if b & 0xF6 == 0xF0)
+                        && parse_header(rest).is_ok()
                 }
+                Container::Latm => latm::is_sync(rest, 0) && latm::parse_header(rest).is_ok(),
+            };
+            if ok {
+                found = Some(at);
+                break;
             }
         }
         match found {
@@ -154,8 +189,16 @@ impl AacDecoder {
         }
     }
 
-    /// 保证缓冲头部是一整帧；返回到它的头（不消费）。
-    fn peek_frame(&mut self) -> Result<Option<AdtsHeader>, DecodeError> {
+    /// 保证缓冲头部是一整帧；返回到它的位置描述（不消费）。
+    fn peek_frame(&mut self) -> Result<Option<Frame>, DecodeError> {
+        match self.container {
+            Container::Adts => self.peek_adts(),
+            Container::Latm => self.peek_latm(),
+        }
+    }
+
+    /// ADTS：7/9 字节头 + payload；长度、块数全在头里。
+    fn peek_adts(&mut self) -> Result<Option<Frame>, DecodeError> {
         loop {
             if self.filled < HEADER_LEN {
                 self.pull(HEADER_LEN)?;
@@ -181,19 +224,85 @@ impl AacDecoder {
                     return Ok(None);
                 }
             }
-            return Ok(Some(hdr));
+            return Ok(Some(Frame {
+                total_len: hdr.frame_len,
+                payload_bit: hdr.header_len() * 8,
+                payload_len: hdr.payload_len(),
+            }));
+        }
+    }
+
+    /// LOAS：3 字节同步层 + `AudioMuxElement`；payload 起于非字节边界（09 C-48）。
+    fn peek_latm(&mut self) -> Result<Option<Frame>, DecodeError> {
+        loop {
+            if self.filled < latm::HEADER_LEN {
+                self.pull(latm::HEADER_LEN)?;
+                if self.filled < latm::HEADER_LEN {
+                    return Ok(None);
+                }
+            }
+            let hdr = match self.buf.get(..self.filled).map(latm::parse_header) {
+                Some(Ok(hdr)) => hdr,
+                _ => {
+                    self.scan_past_garbage()?;
+                    continue;
+                }
+            };
+            if self.filled < hdr.frame_len {
+                self.pull(hdr.frame_len)?;
+                if self.filled < hdr.frame_len {
+                    return Ok(None);
+                }
+            }
+            let el = {
+                let body = self
+                    .buf
+                    .get(latm::HEADER_LEN..hdr.frame_len)
+                    .ok_or(DecodeError::Internal)?;
+                latm::parse_audio_mux_element(body, self.latm)?
+            };
+            if let Some(cfg) = el.config {
+                // 配置可在流中重复出现（ffmpeg 每 20 帧重发一次）；变了就是流中途换参数。
+                match self.latm {
+                    Some(cur) if cur != cfg => return Err(DecodeError::Unsupported),
+                    _ => self.latm = Some(cfg),
+                }
+            }
+            return Ok(Some(Frame {
+                total_len: hdr.frame_len,
+                payload_bit: latm::HEADER_LEN * 8 + el.payload_bit,
+                payload_len: el.payload_len,
+            }));
         }
     }
 
     /// 解缓冲头部的这一帧并消费它；`frame_start` 落在当前 `pos`。
-    fn decode_current(&mut self, hdr: AdtsHeader) -> Result<(), DecodeError> {
+    fn decode_current(&mut self, frame: Frame) -> Result<(), DecodeError> {
         let channels = usize::from(self.fmt.channels);
         if channels == 0 {
             return Err(DecodeError::Internal);
         }
-        let start = hdr.header_len();
-        let end = hdr.frame_len;
-        let payload = self.buf.get(start..end).ok_or(DecodeError::Internal)?;
+        if frame.payload_len == 0 {
+            // 空帧（只有 END/FIL）：整帧丢弃，不产出样点。
+            self.consume(frame.total_len);
+            self.frame_start = self.pos;
+            self.frame_frames = 0;
+            self.cursor = 0;
+            return Ok(());
+        }
+        let payload: &[u8] = if frame.payload_bit.is_multiple_of(8) {
+            let at = frame.payload_bit / 8;
+            self.buf
+                .get(at..at + frame.payload_len)
+                .ok_or(DecodeError::Internal)?
+        } else {
+            let filled = self.filled;
+            let src = self.buf.get(..filled).ok_or(DecodeError::Internal)?;
+            align_bits(src, frame.payload_bit, frame.payload_len, &mut self.shift)?;
+            self.shift
+                .get(..frame.payload_len)
+                .ok_or(DecodeError::Internal)?
+        };
         let pcm = self
             .pcm
             .get_mut(..channels * FRAME_SAMPLES)
@@ -203,7 +312,7 @@ impl AacDecoder {
         if info.channels != channels {
             return Err(DecodeError::InvalidData);
         }
-        self.consume(end);
+        self.consume(frame.total_len);
         self.frame_start = self.pos;
         self.frame_frames = info.samples;
         self.cursor = 0;
@@ -263,9 +372,23 @@ impl AacDecoder {
         Ok(done * channels)
     }
 
-    /// 解析起点：64KiB 内跳前导垃圾（09 C-30 第 10 项），锁定格式与解码器。
+    /// 解析起点：判定容器、64KiB 内跳前导垃圾（09 C-30 第 10 项），锁定格式与解码器。
     fn parse_open(&mut self) -> Result<(), DecodeError> {
         self.pull(LEAD_IN_SCAN)?;
+        self.latm = None;
+        self.container = if self.buf.get(..2).is_some_and(|b| latm::is_sync(b, 0)) {
+            Container::Latm
+        } else {
+            Container::Adts
+        };
+        match self.container {
+            Container::Adts => self.parse_open_adts(),
+            Container::Latm => self.parse_open_latm(),
+        }
+    }
+
+    /// ADTS 起点解析：跳前导垃圾后锁定 LC 与声道。
+    fn parse_open_adts(&mut self) -> Result<(), DecodeError> {
         let filled = self.filled;
         let buf = self.buf.get(..filled).ok_or(DecodeError::Internal)?;
         let skip = AdtsFrames::new(buf)?.lead_in_skipped();
@@ -301,6 +424,65 @@ impl AacDecoder {
         Ok(())
     }
 
+    /// LOAS 起点解析：跳前导垃圾后取首帧 `StreamMuxConfig`，据此锁定量化参数。
+    ///
+    /// 只认**自带配置**（`useSameStreamMux == 0`）的帧作为起点：`useSameStreamMux == 1`
+    /// 的帧没有配置来源，不能当第一帧。
+    fn parse_open_latm(&mut self) -> Result<(), DecodeError> {
+        let filled = self.filled;
+        let buf = self.buf.get(..filled).ok_or(DecodeError::Internal)?;
+        let limit = buf.len().min(LEAD_IN_SCAN);
+        let mut found = None;
+        let mut saw_sync = false;
+        for at in 0..limit {
+            let Some(rest) = buf.get(at..) else {
+                break;
+            };
+            if !latm::is_sync(rest, 0) {
+                continue;
+            }
+            saw_sync = true;
+            let Ok(hdr) = latm::parse_header(rest) else {
+                continue;
+            };
+            let Some(body) = rest.get(latm::HEADER_LEN..hdr.frame_len) else {
+                continue;
+            };
+            let Ok(el) = latm::parse_audio_mux_element(body, None) else {
+                continue;
+            };
+            if let Some(cfg) = el.config {
+                found = Some((at, cfg));
+                break;
+            }
+        }
+        // 有同步字但凑不出可用配置 = 是这个容器、但用了本库不支持的形态（如多节目）。
+        let (start, cfg) = found.ok_or(if saw_sync {
+            DecodeError::Unsupported
+        } else {
+            DecodeError::NotAac
+        })?;
+        self.consume(start);
+        self.latm = Some(cfg);
+        self.fmt = PcmFormat {
+            sample_rate: cfg.sample_rate,
+            channels: cfg.channel_config,
+            bits_per_sample: 32,
+            valid_bits: 32,
+            sample_format: SampleFormat::Float,
+            channel_mask: None,
+        };
+        if self.shift.capacity() < latm::MAX_PAYLOAD {
+            self.shift = vec![0u8; latm::MAX_PAYLOAD];
+        }
+        self.dec = Some(FrameDecoder::new(cfg.sampling_index));
+        self.frame_start = 0;
+        self.frame_frames = 0;
+        self.cursor = 0;
+        self.pos = 0;
+        Ok(())
+    }
+
     /// 回到流起点重新解析（seek 回退用；要求源可 seek）。
     fn restart(&mut self) -> Result<(), DecodeError> {
         self.src
@@ -311,6 +493,7 @@ impl AacDecoder {
         self.filled = 0;
         self.eof = false;
         self.dec = None;
+        self.latm = None;
         self.parse_open()
     }
 
@@ -326,6 +509,9 @@ impl AacDecoder {
         self.frame_frames = 0;
         self.cursor = 0;
         self.pos = 0;
+        self.container = Container::Adts;
+        self.latm = None;
+        self.shift = Vec::new();
     }
 }
 
@@ -392,20 +578,20 @@ impl Decoder for AacDecoder {
             if self.pos == frame {
                 return Ok(self.pos);
             }
-            let Some(hdr) = self.peek_frame()? else {
+            let Some(cur) = self.peek_frame()? else {
                 return Ok(self.pos);
             };
-            let n = u64::from(hdr.samples());
+            let n = u64::from(FRAME_SAMPLES as u32);
             // 当前帧与下一帧都整帧落在目标之前：只消费字节，不解码。
             // LC 每帧采样数固定（`samples()` 恒 1024），所以留两帧就够补重叠。
             if self.pos + n + n <= frame {
-                self.consume(hdr.frame_len);
+                self.consume(cur.total_len);
                 self.pos += n;
                 continue;
             }
             // 剩下至多两帧：老实解出来。第一帧的输出丢弃，只为了把 IMDCT 重叠
             // 状态补齐——否则落点帧的整帧都少掉前置重叠（07 第五编 ≤1 帧误差的来源）。
-            self.decode_current(hdr)?;
+            self.decode_current(cur)?;
             if self.pos + n > frame {
                 let off = usize::try_from(frame - self.pos).map_err(|_| DecodeError::Internal)?;
                 if off > self.frame_frames {
@@ -443,6 +629,28 @@ impl Decoder for AacDecoder {
         // 真归还：close 后不保留大缓冲。
         self.buf = Vec::new();
         self.pcm = Vec::new();
+        self.shift = Vec::new();
         Ok(())
     }
+}
+
+/// 把 `src` 里从第 `bit` 位起的 `len` 字节内容按位左移，使首字节 MSB 对齐写入 `dst`。
+///
+/// LATM 的 `PayloadMux()` 是裸比特串（05 T105），`raw_data_block` 解析器只吃字节对齐输入，
+/// 故先重排。`dst` 容量由 `open()` 一次预留，运行期不再分配。
+fn align_bits(src: &[u8], bit: usize, len: usize, dst: &mut Vec<u8>) -> Result<(), DecodeError> {
+    dst.clear();
+    dst.resize(len, 0);
+    for i in 0..len {
+        let mut byte = 0u8;
+        for b in 0..8 {
+            let at = bit + i * 8 + b;
+            let raw = src.get(at / 8).copied().ok_or(DecodeError::InvalidData)? >> (7 - (at % 8));
+            byte = (byte << 1) | (raw & 1);
+        }
+        if let Some(cell) = dst.get_mut(i) {
+            *cell = byte;
+        }
+    }
+    Ok(())
 }

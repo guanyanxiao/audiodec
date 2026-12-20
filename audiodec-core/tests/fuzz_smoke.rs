@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use audiodec_core::{probe, BytesSource, DecodeError, Decoder, WavDecoder};
+use audiodec_core::{probe, AacDecoder, BytesSource, DecodeError, Decoder, WavDecoder};
 
 fn next(state: &mut u64) -> u64 {
     // xorshift64*：无依赖、可复现。
@@ -260,4 +260,167 @@ fn random_garbage_never_panics() {
             assert_classified(err, &format!("garbage {round} open"));
         }
     }
+}
+
+/// 最小位写入器（MSB 先出），只服务于 LATM 基线的构造。
+struct Bits {
+    out: Vec<u8>,
+    bit: usize,
+}
+
+impl Bits {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            bit: 0,
+        }
+    }
+
+    fn put(&mut self, value: u32, len: u8) {
+        for shift in (0..len).rev() {
+            let bit = ((value >> shift) & 1) as u8;
+            let offset = self.bit & 7;
+            if offset == 0 {
+                self.out.push(0);
+            }
+            if let Some(last) = self.out.last_mut() {
+                *last |= bit << (7 - offset);
+            }
+            self.bit += 1;
+        }
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.put(u32::from(x), 8);
+        }
+    }
+}
+
+/// 一个 LOAS 帧：`with_config` 决定是否重发 `StreamMuxConfig`（单节目单层 CBR，LC 44.1k 立体声）。
+fn loas_frame(with_config: bool, payload: &[u8]) -> Vec<u8> {
+    let mut w = Bits::new();
+    if with_config {
+        w.put(0, 1); // useSameStreamMux
+        w.put(0, 1); // audioMuxVersion
+        w.put(1, 1); // allStreamsSameTimeFraming
+        w.put(0, 6); // numSubFrames
+        w.put(0, 4); // numProgram
+        w.put(0, 3); // numLayer
+        w.put(2, 5); // AOT = LC
+        w.put(4, 4); // sampling_index = 44.1 kHz
+        w.put(2, 4); // channel_config = 2
+        w.put(0, 1); // frameLengthFlag
+        w.put(0, 1); // dependsOnCoreCoder
+        w.put(0, 1); // extensionFlag
+        w.put(0, 3); // frameLengthType = 0
+        w.put(0xFF, 8); // latmBufferFullness
+        w.put(0, 1); // otherDataPresent
+        w.put(0, 1); // crcCheckPresent
+    } else {
+        w.put(1, 1);
+    }
+    let mut left = payload.len();
+    while left >= 255 {
+        w.put(255, 8);
+        left -= 255;
+    }
+    w.put(left as u32, 8);
+    w.bytes(payload);
+    let body = w.out;
+    let mut frame = vec![
+        0x56,
+        0xE0 | ((body.len() >> 8) as u8 & 0x1F),
+        (body.len() & 0xFF) as u8,
+    ];
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// LATM 基线：首帧带配置，后两帧复用配置（09 C-48）。
+fn base_latm() -> Vec<u8> {
+    let payload = [0x11u8; 96];
+    let mut out = loas_frame(true, &payload);
+    out.extend_from_slice(&loas_frame(false, &payload));
+    out.extend_from_slice(&loas_frame(false, &payload));
+    out
+}
+
+/// 与 [`mutate`] 同一套变异，但驱动"任意容器解码器"（本轮为 AAC 的 ADTS/LATM）。
+fn mutate_container<D: Decoder>(
+    base: &[u8],
+    rounds: u32,
+    seed: u64,
+    tag: &str,
+    mut make: impl FnMut() -> D,
+) {
+    let mut rng: u64 = seed;
+    for round in 0..rounds {
+        let mut data = base.to_vec();
+        let edits = 1 + (next(&mut rng) % 4) as usize;
+        for _ in 0..edits {
+            match next(&mut rng) % 4 {
+                0 => {
+                    let idx = (next(&mut rng) as usize) % data.len();
+                    data[idx] ^= (next(&mut rng) as u8) | 1;
+                }
+                1 => {
+                    let keep = (next(&mut rng) as usize) % data.len();
+                    data.truncate(keep);
+                    if data.is_empty() {
+                        data.push(0);
+                    }
+                }
+                2 => {
+                    let extra = 1 + (next(&mut rng) % 32) as usize;
+                    for _ in 0..extra {
+                        data.push(next(&mut rng) as u8);
+                    }
+                }
+                _ => {
+                    let len = data.len();
+                    if len >= 2 {
+                        let at = (next(&mut rng) as usize) % (len - 1);
+                        data.swap(at, at + 1);
+                    }
+                }
+            }
+        }
+        let mut src = BytesSource::new(Arc::from(data.clone()));
+        if let Err(err) = probe(&mut src) {
+            assert_classified(err, &format!("{tag} round {round} probe"));
+            continue;
+        }
+        let mut dec = make();
+        match dec.open(Box::new(BytesSource::new(Arc::from(data)))) {
+            Ok(()) => {
+                let mut buf16 = [0i16; 32];
+                let mut buff = [0f32; 32];
+                for _ in 0..64 {
+                    match dec.read_i16(&mut buf16) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) => {
+                            assert_classified(err, &format!("{tag} round {round} read"));
+                            break;
+                        }
+                    }
+                }
+                let _ = dec.read_f32(&mut buff);
+                let _ = dec.seek(0);
+                let _ = dec.close();
+            }
+            Err(err) => assert_classified(err, &format!("{tag} round {round} open")),
+        }
+    }
+}
+
+/// AAC 两条容器路径的变异回归（ADTS / LATM）。
+fn mutate_aac(base: &[u8], rounds: u32, seed: u64, tag: &str) {
+    mutate_container(base, rounds, seed, tag, AacDecoder::new);
+}
+
+#[test]
+fn mutated_latm_never_panics() {
+    mutate_aac(&base_latm(), 8_000, 0x5EED_1A7B_0000_0001, "latm");
 }

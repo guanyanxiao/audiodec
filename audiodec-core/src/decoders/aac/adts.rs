@@ -26,7 +26,9 @@ const MIN_FRAME_LEN: usize = HEADER_LEN;
 const MAX_FRAME_LEN: usize = 1 << 13;
 
 /// 采样率表，索引 0..=12；13/14 保留，15 为 ADTS 禁用（显式频率）。
-const SAMPLE_RATES: [u32; 13] = [
+///
+/// LATM 的 `AudioSpecificConfig` 用同一张表（09 C-48），故对 crate 内可见。
+pub(crate) const SAMPLE_RATES: [u32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
 
