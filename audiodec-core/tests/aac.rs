@@ -1405,6 +1405,43 @@ fn probe_rejects_bare_sync_word() {
 }
 
 #[test]
+fn probe_id3_prefixed_adts_is_recognised() {
+    // 09 C-52：ID3v2.3 标签（113 B，同 File1.aac）后接合法 ADTS → 跳过标签后两判据都跑，
+    // MP3 判据落空、ADTS 两帧门槛命中 → Aac
+    let mut data = vec![b'I', b'D', b'3', 3, 0, 0, 0x00, 0x00, 0x00, 0x67];
+    data.extend_from_slice(&[0u8; 0x67]);
+    data.extend_from_slice(S_44K_192K);
+    let mut src = adts_source(data);
+    assert_eq!(probe(&mut src).expect("识别 ID3+ADTS"), Format::Aac);
+    assert_eq!(src.position(), 0, "探测不得推进游标");
+}
+
+#[test]
+fn probe_id3_v23_experimental_flag_then_adts() {
+    // 05 T116：v2.3 flags 0x10 是 experimental，不得多跳 10 字节吃掉 ADTS 帧头
+    let mut data = vec![b'I', b'D', b'3', 3, 0, 0x10, 0x00, 0x00, 0x00, 0x0A];
+    data.extend_from_slice(&[0u8; 10]);
+    data.extend_from_slice(S_44K_192K);
+    let mut src = adts_source(data);
+    assert_eq!(probe(&mut src).expect("识别 ID3+ADTS"), Format::Aac);
+}
+
+#[test]
+fn open_prescan_failure_degrades_without_failing_open() {
+    // 09 C-51 v4：open 首帧预扫是 best-effort，首帧损坏时预扫失败 → 降级放行，
+    // open 的失败面不变（错误留给首读），不得因预扫把 open 变成错误。
+    let hdr = parse_header(S_44K_192K).expect("首帧头");
+    let mut data = S_44K_192K.to_vec();
+    for b in &mut data[hdr.header_len()..hdr.frame_len] {
+        *b = 0xA5; // 破坏首帧 payload
+    }
+    let mut dec = AacDecoder::new();
+    dec.open(Box::new(adts_source(data)))
+        .expect("首帧损坏时 open 仍须成功（预扫降级）");
+    assert_eq!(dec.get_pcm_format().sample_rate, 44_100);
+}
+
+#[test]
 fn probe_does_not_advance_on_failure() {
     let mut src = adts_source(vec![0xFF, 0xF1, 0x50, 0x80, 0x00, 0x00, 0x00, 0x00]);
     assert!(probe(&mut src).is_err());

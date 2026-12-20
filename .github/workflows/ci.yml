@@ -190,6 +190,17 @@ jobs:
           print("跨平台素材哈希一致")
           PY
 
+  # docs/09 C-51 §八：证据素材不入仓二进制，证据源 = URL + sha256。
+  # 只拉取并校验 5 份真实 HE-AAC 产物；脚本与清单不在 CI 里跑就等于文档不是门禁（DeepSeek #6）。
+  evidence-c51:
+    name: evidence c51 sha256
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch + sha256sum -c
+        run: bash tools/evidence/fetch_c51.sh /tmp/c51-evidence
+
   # docs/03 8.2：PR 每个 target 2 CPU 分钟（C-21）。这里只拦回归，不替代里程碑出口的配额统计。
   fuzz-smoke:
     name: fuzz smoke (${{ matrix.target }})

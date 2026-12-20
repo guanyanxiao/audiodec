@@ -62,11 +62,11 @@ fn desc(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `mp4a` 的 `esds`（LC、44.1 kHz、2ch）。
-fn esds_lc() -> Vec<u8> {
-    let asc = [0x12u8, 0x10];
+/// `mp4a` 的 `esds`（默认 LC、44.1 kHz、2ch；可用 `asc_override` 换 ASC）。
+fn esds_lc(asc_override: Option<&[u8]>) -> Vec<u8> {
+    let asc: &[u8] = asc_override.unwrap_or(&[0x12u8, 0x10]);
     let mut dcd = vec![0x40, 0x15, 0, 0, 0, 0, 0, 1, 0xF4, 0, 0, 1, 0x54];
-    dcd.extend_from_slice(&desc(0x05, &asc));
+    dcd.extend_from_slice(&desc(0x05, asc));
     let mut es = vec![0, 1, 0];
     es.extend_from_slice(&desc(0x04, &dcd));
     let mut body = vec![0u8; 4];
@@ -111,6 +111,10 @@ struct Spec {
     stsc_override: Option<Vec<(u32, u32)>>,
     /// 顶层追加的额外盒（测拒绝路径）。
     extra: Vec<Vec<u8>>,
+    /// `esds` 里的 ASC 覆盖（`None` 用默认 `[0x12, 0x10]`）。
+    asc_override: Option<Vec<u8>>,
+    /// `mdhd.timescale`（默认 44,100；0 表示沿用 44,100，避免改动旧用例语义）。
+    mdhd_timescale: u32,
 }
 
 impl Default for Spec {
@@ -125,6 +129,8 @@ impl Default for Spec {
             alac: false,
             stsc_override: None,
             extra: Vec::new(),
+            asc_override: None,
+            mdhd_timescale: 0,
         }
     }
 }
@@ -144,7 +150,7 @@ fn sample_entry(spec: &Spec) -> Vec<u8> {
         prefix.extend_from_slice(&bx(b"alac", &inner));
         bx(b"alac", &prefix)
     } else {
-        prefix.extend_from_slice(&esds_lc());
+        prefix.extend_from_slice(&esds_lc(spec.asc_override.as_deref()));
         bx(b"mp4a", &prefix)
     }
 }
@@ -232,7 +238,12 @@ fn build_moov(spec: &Spec, base: u64) -> Vec<u8> {
     hdlr_body.extend_from_slice(b"\0");
     let hdlr = bx(b"hdlr", &full(0, 0, &hdlr_body));
     let mut mdhd_body = vec![0u8; 8];
-    mdhd_body.extend_from_slice(&44_100u32.to_be_bytes()); // timescale
+    let timescale = if spec.mdhd_timescale == 0 {
+        44_100
+    } else {
+        spec.mdhd_timescale
+    };
+    mdhd_body.extend_from_slice(&timescale.to_be_bytes()); // timescale
     mdhd_body.extend_from_slice(&0u32.to_be_bytes()); // duration
     mdhd_body.extend_from_slice(&[0u8; 4]); // language + pre_defined
     let mdhd = bx(b"mdhd", &full(0, 0, &mdhd_body));
@@ -404,6 +415,8 @@ fn multi_chunk_spec() -> Spec {
         alac: false,
         stsc_override: None,
         extra: Vec::new(),
+        asc_override: None,
+        mdhd_timescale: 0,
     }
 }
 
@@ -827,6 +840,51 @@ fn probe_mp4_open_routes_both_codecs() {
     assert_eq!(
         (fmt.sample_rate, fmt.channels, fmt.bits_per_sample),
         (44_100, 2, 24)
+    );
+}
+
+#[test]
+fn aac_lc_22k_with_timescale_44k_is_not_rejected() {
+    // 09 C-51 v4 #3 负例（T115）：AAC-LC 22,050 + mdhd.timescale 44,100 是合法文件，
+    // mdhd 2× 不得再单独判 HE-AAC；stts delta 2048（timescale 刻度）换算为 1024 帧/样本。
+    let spec = Spec {
+        sizes: vec![16, 16, 16, 16],
+        chunks: vec![4],
+        stts: vec![(4, 2048)],
+        asc_override: Some(vec![0x13, 0x88]), // AOT=2、sfi=7(22,050)、ch=1
+        mdhd_timescale: 44_100,
+        ..Spec::default()
+    };
+    let data = build_mp4(&spec);
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(&data)))
+        .expect("AAC-LC 22,050 + timescale 44,100 不得拒");
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (22_050, 1));
+    assert_eq!(dec.get_total_frames(), Some(4 * 1024));
+}
+
+#[test]
+fn asc_sync_extension_sbr_is_rejected_at_open() {
+    // 09 C-51 v4 #4：ASC syncExt 0x2B7 → extAOT=5 → sbrPresent=1 在 open 期拒（哪怕 mdhd == 采样率）
+    // 位串：AOT=2(00010) sfi=4(0100) ch=2(0010) flags 000，接 0x2B7(01010110111) extAOT=5(00101) sbr=1
+    // → 00010010 00010000 01010110 11100101 1 0000000 = 0x12 0x10 0x56 0xE5 0x80
+    let asc = vec![0x12u8, 0x10, 0x56, 0xE5, 0x80];
+    let spec = Spec {
+        sizes: vec![16, 16],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        asc_override: Some(asc),
+        ..Spec::default()
+    };
+    let data = build_mp4(&spec);
+    let mut src = bytes(&data);
+    // probe 仍报 MP4（探测层不因 SBR 改变）
+    assert_eq!(probe(&mut src), Ok(Format::Mp4));
+    let mut dec = Mp4AacDecoder::new();
+    assert_eq!(
+        dec.open(Box::new(bytes(&data))).unwrap_err(),
+        DecodeError::HeAacUnsupported
     );
 }
 

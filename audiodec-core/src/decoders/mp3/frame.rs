@@ -216,10 +216,16 @@ impl FrameHeader {
 }
 
 /// ID3v2 标签字节数（含头与可选 footer）；`0` 表示没有标签。
+///
+/// 05 T116：footer 标志 `0x10` 只在 v2.4 有效（v2.3 的同一比特是 experimental），
+/// 且只认版本 2/3/4；头不足 10 字节的 `ID3` 前缀按损坏标签返回 `None`（09 C-52）。
 #[allow(clippy::indexing_slicing)]
 pub fn id3v2_len(head: &[u8]) -> Option<usize> {
-    if head.len() < 10 || &head[0..3] != b"ID3" {
+    if head.get(..3) != Some(b"ID3") {
         return Some(0);
+    }
+    if head.len() < 10 || !(2..=4).contains(&head[3]) {
+        return None;
     }
     let mut size = 0usize;
     for i in 0..4 {
@@ -230,7 +236,7 @@ pub fn id3v2_len(head: &[u8]) -> Option<usize> {
         size = (size << 7) | usize::from(b);
     }
     let mut total = 10usize.checked_add(size)?;
-    if head[5] & 0x10 != 0 {
+    if head[3] == 4 && head[5] & 0x10 != 0 {
         total = total.checked_add(10)?;
     }
     Some(total)

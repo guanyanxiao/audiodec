@@ -101,11 +101,17 @@ fn id3v2_syncsafe_length() {
     // 普通标签：size bytes 00 00 00 0A → 10 + 10 = 20
     let len = id3v2_len(&[b'I', b'D', b'3', 4, 0, 0, 0x00, 0x00, 0x00, 0x0A]).expect("合法标签");
     assert_eq!(len, 20);
-    // footer 标志位：再加 10
+    // footer 标志位：v2.4 再加 10
     let len = id3v2_len(&[b'I', b'D', b'3', 4, 0, 0x10, 0x00, 0x00, 0x00, 0x0A]).expect("合法标签");
     assert_eq!(len, 30);
-    // 非 ID3
-    // 非 ID3：返回 0（可跳 0 字节），不是 None。\n    assert_eq!(id3v2_len(&[0xFF, 0xFB, 0x90, 0x00]), Some(0));
+    // 05 T116：v2.3 的 0x10 是 experimental，不是 footer，不得多加 10 字节
+    let len = id3v2_len(&[b'I', b'D', b'3', 3, 0, 0x10, 0x00, 0x00, 0x00, 0x0A]).expect("合法标签");
+    assert_eq!(len, 20);
+    // 只认版本 2/3/4；头不足 10 字节的 ID3 前缀按损坏标签拒绝
+    assert!(id3v2_len(&[b'I', b'D', b'3', 5, 0, 0, 0x00, 0x00, 0x00, 0x0A]).is_none());
+    assert!(id3v2_len(&[b'I', b'D', b'3', 3]).is_none());
+    // 非 ID3：返回 0（可跳 0 字节），不是 None。
+    assert_eq!(id3v2_len(&[0xFF, 0xFB, 0x90, 0x00]), Some(0));
 }
 
 /// 构造一帧：帧头 + side info，`Xing`/`LAME` 等索引信息落在 side info 之后的 ancillary 区。
@@ -293,6 +299,43 @@ fn probe_rejects_oversized_id3() {
     let data = [b'I', b'D', b'3', 4, 0, 0, 0x7F, 0x7F, 0x7F, 0x7F];
     let mut src = BytesSource::new(Arc::from(&data[..]));
     assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+}
+
+#[test]
+fn probe_id3_then_non_audio_is_rejected() {
+    // 09 C-52 负例：ID3 后接随机字节 / WAV magic / 截断标签 → 不得误判为 MP3 或 AAC
+    let mut tag = vec![b'I', b'D', b'3', 3, 0, 0, 0x00, 0x00, 0x00, 0x0A];
+    tag.extend_from_slice(&[0u8; 10]);
+    let mut random = tag.clone();
+    random.extend_from_slice(&[0x12, 0x34, 0x56, 0x78].repeat(16));
+    assert_eq!(
+        probe(&mut BytesSource::new(Arc::from(&random[..]))),
+        Err(DecodeError::Unsupported)
+    );
+    let mut wav = tag.clone();
+    wav.extend_from_slice(b"RIFF\x24\x08\x00\x00WAVEfmt ");
+    assert_eq!(
+        probe(&mut BytesSource::new(Arc::from(&wav[..]))),
+        Err(DecodeError::Unsupported)
+    );
+    // 标签声明 10 字节但文件内不足：ID3 后 EOF/截断 → Unsupported，不 panic
+    let truncated = [
+        b'I', b'D', b'3', 3, 0, 0, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00,
+    ];
+    assert_eq!(
+        probe(&mut BytesSource::new(Arc::from(&truncated[..]))),
+        Err(DecodeError::Unsupported)
+    );
+}
+
+#[test]
+fn probe_id3_v23_experimental_flag_does_not_shift_offset() {
+    // 05 T116：v2.3 flags 0x10（experimental）不得被当 footer 多跳 10 字节
+    let mut data = vec![b'I', b'D', b'3', 3, 0, 0x10, 0x00, 0x00, 0x00, 0x0A];
+    data.extend_from_slice(&[0u8; 10]);
+    data.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00, 0, 0, 0, 0]);
+    let mut src = BytesSource::new(Arc::from(&data[..]));
+    assert_eq!(probe(&mut src).expect("识别"), Format::Mp3);
 }
 
 #[test]

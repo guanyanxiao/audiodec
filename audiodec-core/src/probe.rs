@@ -5,6 +5,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::decoders::aac::adts::{
     parse_header as parse_adts_header, HEADER_LEN as ADTS_HEADER_LEN,
@@ -53,6 +54,8 @@ impl Format {
 
 /// 探测期允许的最大前瞻窗口（07 6.2：8KB 预算）。
 const PROBE_WINDOW: usize = 8 * 1024;
+/// 识别到 `ID3` 前缀并跳过标签后追加的扫描额度（09 C-08、C-52）。
+const ID3_EXTRA_WINDOW: usize = 4 * 1024;
 
 /// 探测格式。顺序 WAV → FLAC → MP3 → AAC（01 第三编）。
 ///
@@ -87,14 +90,7 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
         _ if head.get(4..8) == Some(b"ftyp".as_slice()) => probe_mp4(src),
         _ => {
             let head = head.get(..n).ok_or(DecodeError::Internal)?;
-            match probe_mpeg_audio(src, head) {
-                Ok(fmt) => Ok(fmt),
-                // ID3 前缀只由 MP3 判据处理：标签损坏就明确拒绝，不再猜 AAC。
-                Err(DecodeError::Unsupported) if head.get(..3) != Some(b"ID3") => {
-                    probe_adts(src).or_else(|_| probe_latm(src))
-                }
-                Err(e) => Err(e),
-            }
+            probe_audio(src, head)
         }
     }
 }
@@ -187,80 +183,136 @@ impl AudioSource for WindowSource {
     }
 }
 
-/// MP3 判据（07 6.1）：ID3v2 可跳（≤1MB，T34）后再看帧同步。
+/// 音频类（MP3 / ADTS / LATM）探测分派（09 C-52 v3）。
 ///
-/// 单看 `0xFF` 属弱判据，必须叠加 [`parse_header`] 的五项校验；
-/// 判据不足一律 `Unsupported`，不得用后缀兜底。
-fn probe_mpeg_audio(src: &mut dyn AudioSource, head: &[u8]) -> Result<Format, DecodeError> {
-    let skip = if head.get(..3) == Some(b"ID3") {
-        let len = id3v2_len(head).ok_or(DecodeError::InvalidData)?;
-        if len > ID3_MAX_TAG {
-            // T34：标签超预算，明确拒绝而不是无界跳过。
-            return Err(DecodeError::Unsupported);
+/// 无 `ID3` 前缀：MP3 → ADTS → LATM（原顺序）。有 `ID3` 前缀：校验标签、跳过，
+/// **两条判据都跑**；只中一条才采用；都中 → MP3 补第二帧校验（ADTS 本就两帧门槛），
+/// 仍分不出 → `Unsupported`（不静默优先 MP3）。
+fn probe_audio(src: &mut dyn AudioSource, head: &[u8]) -> Result<Format, DecodeError> {
+    let tagged = head.get(..3) == Some(b"ID3");
+    if !tagged {
+        if probe_mpeg_audio(src, 0, PROBE_WINDOW)? {
+            return Ok(Format::Mp3);
         }
-        len as u64
-    } else {
-        0
-    };
-    if frame_sync_at(src, skip)? {
-        return Ok(Format::Mp3);
+        return match probe_adts(src, 0, PROBE_WINDOW) {
+            Ok(true) => Ok(Format::Aac),
+            _ => probe_latm(src),
+        };
     }
-    Err(DecodeError::Unsupported)
+    // C-08：识别到 ID3 时按 syncsafe 长度跳过（上限 1 MB），跳过后追加 4 KiB 扫描额度。
+    let len = id3v2_len(head).ok_or(DecodeError::InvalidData)?;
+    if len > ID3_MAX_TAG {
+        // T34：标签超预算，明确拒绝而不是无界跳过。
+        return Err(DecodeError::Unsupported);
+    }
+    let skip = len as u64;
+    let budget = PROBE_WINDOW + ID3_EXTRA_WINDOW;
+    let mp3 = probe_mpeg_audio(src, skip, budget)?;
+    let aac = probe_adts(src, skip, budget)?;
+    match (mp3, aac) {
+        (true, false) => Ok(Format::Mp3),
+        (false, true) => Ok(Format::Aac),
+        (true, true) if !mp3_second_frame_ok(src, skip, budget)? => Ok(Format::Aac),
+        _ => Err(DecodeError::Unsupported),
+    }
 }
 
-/// `offset` 处是否是合法 Layer III 帧头；返回前源位置必须复原（07 6.2）。
-fn frame_sync_at(src: &mut dyn AudioSource, offset: u64) -> Result<bool, DecodeError> {
+/// 只读窗口：从 `offset` 起最多取 `len` 字节；返回实际读到的字节（短读即 EOF）。
+///
+/// 可 seek 源：seek → peek → 复原位置。不可 seek 源：只允许在 `budget`
+/// （8 KiB，有 ID3 时再 +4 KiB）前瞻预算内一次性 peek，越界 `Unsupported`。
+fn peek_at(
+    src: &mut dyn AudioSource,
+    offset: u64,
+    len: usize,
+    budget: usize,
+) -> Result<Vec<u8>, DecodeError> {
     if src.is_seekable() {
         let saved = src.position();
-        let reached = src
-            .seek(SeekFrom::Start(offset))
-            .map_err(DecodeError::from_source)?;
-        let mut raw = [0u8; 4];
-        let got = src.peek(&mut raw).map_err(DecodeError::from_source)?;
+        // 偏移越界（ID3 声明长度超出文件）按短读处理，不升级成错误（09 C-52 负例）。
+        if src.seek(SeekFrom::Start(offset)).ok() != Some(offset) {
+            let _ = src.seek(SeekFrom::Start(saved));
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; len];
+        let got = src.peek(&mut buf).map_err(DecodeError::from_source)?;
         src.seek(SeekFrom::Start(saved))
             .map_err(DecodeError::from_source)?;
-        return Ok(reached == offset && got == 4 && parse_header(&raw).is_ok());
+        buf.truncate(got);
+        return Ok(buf);
     }
-    // 不可 seek 的源：只允许在探测预算内一次性前瞻，超出即判据不足。
     let want = usize::try_from(offset)
-        .map_err(|_| DecodeError::Unsupported)?
-        .checked_add(4)
+        .ok()
+        .and_then(|o| o.checked_add(len))
         .ok_or(DecodeError::LimitExceeded)?;
-    if want > PROBE_WINDOW {
+    if want > budget {
         return Err(DecodeError::Unsupported);
     }
     let mut buf = vec![0u8; want];
     let got = src.peek(&mut buf).map_err(DecodeError::from_source)?;
-    if got < want {
-        return Ok(false);
+    let from = usize::try_from(offset).map_err(|_| DecodeError::Internal)?;
+    if got <= from {
+        return Ok(Vec::new());
     }
-    let at = buf
-        .get(usize::try_from(offset).map_err(|_| DecodeError::Internal)?..)
-        .ok_or(DecodeError::Internal)?;
-    Ok(parse_header(at).is_ok())
+    Ok(buf.get(from..got).map(<[u8]>::to_vec).unwrap_or_default())
 }
 
-/// AAC 判据（09 C-30 第 7 项）：合法 ADTS 头，且**按首帧长度定位到的第二帧头也合法**。
+/// MP3 判据（07 6.1）：`offset` 处是合法 Layer III 帧头（`parse_header` 五项校验）。
 ///
-/// 只认 `0xFFF` 会把随机二进制判成 AAC，故必须两帧；第二帧头落在 8KB 前瞻预算外
+/// 返回 `Ok(true)` = 命中；`Ok(false)` = 不是；`Err(Unsupported)` = 不可 seek 源超探测预算。
+fn probe_mpeg_audio(
+    src: &mut dyn AudioSource,
+    offset: u64,
+    budget: usize,
+) -> Result<bool, DecodeError> {
+    let raw = peek_at(src, offset, 4, budget)?;
+    if raw.len() < 4 {
+        return Ok(false);
+    }
+    Ok(parse_header(&raw).is_ok())
+}
+
+/// MP3 第二帧门槛（只在「ID3 前缀 + 两条判据都中」时用于消歧，09 C-52 v3）：
+/// 按首帧 `frame_len` 定位到的第二帧也必须是合法 Layer III 帧头。
+fn mp3_second_frame_ok(
+    src: &mut dyn AudioSource,
+    offset: u64,
+    budget: usize,
+) -> Result<bool, DecodeError> {
+    let raw = peek_at(src, offset, 4, budget)?;
+    if raw.len() < 4 {
+        return Ok(false);
+    }
+    let Ok(hdr) = parse_header(&raw) else {
+        return Ok(false);
+    };
+    let next = offset
+        .checked_add(hdr.frame_len as u64)
+        .ok_or(DecodeError::Internal)?;
+    let raw2 = peek_at(src, next, 4, budget)?;
+    if raw2.len() < 4 {
+        return Ok(false);
+    }
+    Ok(parse_header(&raw2).is_ok())
+}
+
+/// AAC 判据（09 C-30 第 7 项、C-52 v3）：`offset` 处合法 ADTS 头，且**按首帧长度
+/// 定位到的第二帧头也合法**。
+///
+/// 只认 `0xFFF` 会把随机二进制判成 AAC，故必须两帧；第二帧头落在 8 KiB 前瞻预算外
 /// （含单帧流）一律按判据不足返回 `Unsupported`，不用单帧头兜底（07 6.2、C-34）。
-fn probe_adts(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
-    let mut buf = vec![0u8; PROBE_WINDOW];
-    let got = src.peek(&mut buf).map_err(DecodeError::from_source)?;
-    let win = buf.get(..got).ok_or(DecodeError::Internal)?;
-    let Ok(first) = parse_adts_header(win) else {
-        return Err(DecodeError::Unsupported);
+fn probe_adts(src: &mut dyn AudioSource, offset: u64, budget: usize) -> Result<bool, DecodeError> {
+    let win = peek_at(src, offset, PROBE_WINDOW, budget)?;
+    let Ok(first) = parse_adts_header(&win) else {
+        return Ok(false);
     };
     let Some(second) = win.get(first.frame_len..) else {
-        return Err(DecodeError::Unsupported);
+        return Ok(false);
     };
     if second.len() < ADTS_HEADER_LEN {
-        return Err(DecodeError::Unsupported);
+        return Ok(false);
     }
-    match parse_adts_header(second) {
-        Ok(_) => Ok(Format::Aac),
-        Err(_) => Err(DecodeError::Unsupported),
-    }
+    Ok(parse_adts_header(second).is_ok())
 }
 
 /// LATM/LOAS 判据（09 C-48）：LOAS 同步字 + 首帧自带 `StreamMuxConfig` + 第二帧也是 LOAS。

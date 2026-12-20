@@ -79,6 +79,9 @@ pub struct AacLcConfig {
     pub sampling_index: u8,
     /// 声道配置（1/2）。
     pub channels: u8,
+    /// ASC 配置层带 SBR 信令（syncExt 0x2B7 → AOT 5 → sbrPresentFlag=1，09 C-51 v4）。
+    /// 探测层不看它（probe 仍报 MP4），`open` 期据此拒收。
+    pub sbr_signaled: bool,
 }
 
 /// 样本在文件与合成流里的位置。
@@ -246,6 +249,12 @@ impl Mp4AudioTrack {
     /// 由原始表构造并校验（`stsz`/`stts`/`stsc` 三方对不上即 `InvalidData`）。
     fn build(raw: RawTrack) -> Result<Self, DecodeError> {
         let codec = raw.codec.ok_or(DecodeError::Unsupported)?;
+        if let Mp4Codec::AacLc(cfg) = codec {
+            if cfg.sbr_signaled {
+                // 配置层（ASC syncExt）已见 SBR 信令：open 期直接拒（09 C-51 v4 §四 #4/#5）。
+                return Err(DecodeError::HeAacUnsupported);
+            }
+        }
         let sample_count = raw.sample_count;
         if sample_count == 0 || raw.sizes.len() != usize::try_from(sample_count).unwrap_or(0) {
             return Err(DecodeError::InvalidData);
@@ -329,17 +338,33 @@ impl Mp4AudioTrack {
             Mp4Codec::AacLc(cfg) => (cfg.sample_rate, cfg.channels),
             Mp4Codec::Alac(cfg) => (cfg.sample_rate, cfg.channels),
         };
-        if raw.timescale == 0 || raw.timescale != sample_rate {
-            // 时长单位与采样率不一致时拼接不出整数帧，本轮明确拒绝（09 C-50 实现期收窄）。
-            // 恰为两倍是隐式 SBR 的容器特征（ASC 采样率是核心采样率，时钟按输出采样率走），
-            // 与 HE-AAC 拒收同一口径（09 C-51）。
-            if raw.timescale == sample_rate.saturating_mul(2) {
-                return Err(DecodeError::HeAacUnsupported);
-            }
+        if raw.timescale == 0 {
             return Err(DecodeError::Unsupported);
         }
-        let priming = u64::try_from(raw.media_time).unwrap_or(0);
-        if priming >= total_units {
+        // 09 C-51 v4 #3：`mdhd.timescale == 2 × ASC 采样率` 不再单独判 HE-AAC（T115 假阳性）。
+        // AAC-LC 允许 timescale 与采样率不同，只要时长能整除换算成采样帧
+        // （如 LC 22,050 + timescale 44,100）；换算不整除仍拒（C-50 收窄不变）。
+        let (total_frames, priming) = if raw.timescale == sample_rate {
+            (total_units, u64::try_from(raw.media_time).unwrap_or(0))
+        } else if matches!(codec, Mp4Codec::AacLc(_)) {
+            let ts = u128::from(raw.timescale);
+            let sr = u128::from(sample_rate);
+            let to_frames = |units: u128| -> Option<u64> {
+                let n = units.checked_mul(sr)?;
+                if n % ts != 0 {
+                    return None;
+                }
+                u64::try_from(n / ts).ok()
+            };
+            let media_time =
+                u128::try_from(raw.media_time).map_err(|_| DecodeError::InvalidData)?;
+            let total = to_frames(u128::from(total_units)).ok_or(DecodeError::Unsupported)?;
+            let priming = to_frames(media_time).ok_or(DecodeError::Unsupported)?;
+            (total, priming)
+        } else {
+            return Err(DecodeError::Unsupported);
+        };
+        if priming >= total_frames {
             return Err(DecodeError::InvalidData);
         }
         Ok(Self {
@@ -347,7 +372,7 @@ impl Mp4AudioTrack {
             timescale: raw.timescale,
             sample_rate,
             channels,
-            total_frames: total_units - priming,
+            total_frames: total_frames - priming,
             priming_frames: priming,
             sizes: raw.sizes,
             chunk_first_sample,
@@ -779,11 +804,29 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
         // extensionFlag == 1。
         return Err(DecodeError::Unsupported);
     }
+    // 配置层信令（09 C-51 v4 §四 #4/#5）：GASpecificConfig 之后的 syncExtensionType
+    // 0x2B7 → extensionAudioObjectType=5 → sbrPresentFlag=1（PS 的 0x548 跟在 sbrPresent=1 之后）。
+    // 此处只记标志：probe 仍报 MP4，`Mp4AudioTrack::build`（open 期）才拒。
+    let sbr_signaled = asc_sync_ext_signals_sbr(&mut br);
     Ok(Mp4Codec::AacLc(AacLcConfig {
         sample_rate,
         sampling_index,
         channels,
+        sbr_signaled,
     }))
+}
+
+/// ASC 配置层 SBR 信令：`syncExtensionType == 0x2B7` 且 `extensionAudioObjectType == 5`
+/// 且 `sbrPresentFlag == 1`（其后若跟 `0x548` + `psPresentFlag=1` 同属此类；PS 在 SBR 之后）。
+/// 位不够读即视为无该信令，不升级成错误。
+fn asc_sync_ext_signals_sbr(br: &mut BitReader<'_>) -> bool {
+    if br.read(11) != Ok(0x2B7) {
+        return false;
+    }
+    if br.read(5) != Ok(5) {
+        return false;
+    }
+    br.read(1) == Ok(1)
 }
 
 /// ALAC magic cookie（24 字节大端）。

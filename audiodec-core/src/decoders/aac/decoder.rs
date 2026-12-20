@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use crate::convert::{CastFrom, PcmF32};
 use crate::decoders::aac::adts::{parse_header, AdtsFrames, HEADER_LEN, LEAD_IN_SCAN};
 use crate::decoders::aac::frame::{FrameDecoder, FRAME_SAMPLES};
-use crate::decoders::aac::latm;
+use crate::decoders::aac::{ics, latm};
 use crate::decoders::Decoder;
 use crate::error::DecodeError;
 use crate::format::{DecoderState, PcmFormat, SampleFormat};
@@ -421,7 +421,32 @@ impl AacDecoder {
         self.frame_frames = 0;
         self.cursor = 0;
         self.pos = 0;
+        self.prescan_first_frame(hdr.sampling_index)?;
         Ok(())
+    }
+
+    /// 首帧预扫（09 C-51 v4 方案 (a)）：零信令流（ADTS 无 ASC，或 MP4 的 ASC 无 AOT=5/29、
+    /// 无 syncExt 0x2B7/0x548）在 `open` 末尾做一次 best-effort 提前拒收——复用现成 LC
+    /// 首帧解析，看 `fill_element` 是否带 `EXT_SBR_DATA`(0x0D)/`EXT_SBR_DATA_CRC`(0x0E)。
+    ///
+    /// 预扫解析失败（首帧损坏 / 截断 / 非 AAC / sample table 异常）一律**降级放行**，
+    /// 不改 `open` 的错误面；只有明确检出 HE-AAC 才在 `open` 拒。
+    fn prescan_first_frame(&mut self, sampling_index: u8) -> Result<(), DecodeError> {
+        let Ok(Some(frame)) = self.peek_frame() else {
+            return Ok(());
+        };
+        if frame.payload_bit % 8 != 0 || frame.payload_len == 0 {
+            return Ok(());
+        }
+        let at = frame.payload_bit / 8;
+        let Some(payload) = self.buf.get(at..at + frame.payload_len) else {
+            return Ok(());
+        };
+        let mut scratch = Vec::with_capacity(8);
+        match ics::parse_block_into(payload, sampling_index, &mut scratch) {
+            Err(DecodeError::HeAacUnsupported) => Err(DecodeError::HeAacUnsupported),
+            _ => Ok(()),
+        }
     }
 
     /// LOAS 起点解析：跳前导垃圾后取首帧 `StreamMuxConfig`，据此锁定量化参数。
