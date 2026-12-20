@@ -374,7 +374,9 @@ impl Mp3Decoder {
             }
         };
         let len = hdr.frame_len;
-        if len <= 4 || len > MAX_FRAME_BYTES {
+        // free-format 的帧长来自同步字间距（C-47），可能短到装不下帧头本身；
+        // 此处必须按 `header_and_crc()` 判，否则 `payload_start > len` 会落到 Internal。
+        if len <= hdr.header_and_crc() || len > MAX_FRAME_BYTES {
             return Err(DecodeError::InvalidData);
         }
         {

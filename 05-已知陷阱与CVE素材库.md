@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.36 | 2026-12-20 | 第十编（新增 T108） | T108：free-format 帧长可短于帧头，`decode_attempt` 守卫写死 4 导致 `payload_start > len` 落到 Internal；改为按 `header_and_crc()` 判，并修 `mp3scan` 同类越界 | CI fuzz run 50618497406 crash 样本重放；`tests/mp3.rs::free_format_short_frame_len_is_invalid_data` |
 | v1.35 | 2026-12-20 | 第十编（新增 T106/T107） | T106：Ogg-FLAC 四坑（头部包收在页尾、坏页被 T23 重同步吞成"流结束"需毒化、帧跨包判据=包首帧同步、granule 不参与判定）；T107：G4 173.9% 是口径累计而非门禁失败 | `tools/flacref/run_ogg.sh` 三组逐字节对拍；09 C-49 |
 | v1.34 | 2026-12-18 | T104（新增，未修）、T103（残余定性更正） | VBRI 索引帧未纳入 `index_skip`，交付恒多一帧，按**已知缺陷**登记（非"未对拍的不确定"），1.0 不修、1.x 补样本后修；T103 残余只留"不可 seek 流"一条（已知限制） | 项目所有者 2026-12-18 签字：定性必须区分"设计边界"与"已知会错"；语料无 VBRI 样本 |
 | v1.33 | 2026-12-18 | T103（补残余边界、State 定稿） | T103 处置已完成，补记两条残余边界：不可 seek 流不解析索引/tag（索引帧按静音输出、长度 `None`）、VBRI 索引帧未纳入 `index_skip`（无样本、未对拍）；两者不影响六样本与 ffmpeg/minimp3 高层逐字节一致 | 09 C-41 补注；`decoder_forward_only_on_stream_source` 断言 `get_total_frames() == None` |
@@ -914,3 +915,13 @@
 - 唯一"失败"形态是：出现 crash/卡死、或 30 秒不返回（03 8.2、09 C-31）。当前台账零 crash、零 artifact。
 - 必守：读 G4 只看"是否 ≥ 门槛"，比例超过 100% 属正常累计；要判断健康度看"连续 3 夜零新覆盖单元"与 crash 记录，不看百分比。
 - 关联：`xtask fuzz-budget`、`fuzz/fuzz_budget.tsv`、00 第五编配额注。
+
+### T108 free-format 推出"短到装不下帧头"的帧长，越界保护被误报成 `Internal` `[V]`
+
+- 现象：CI `fuzz smoke (decode_probe)` 在 C-49 三笔提交后 5 秒内崩，22 字节样本（`ff fb 03 03 13 ff fa …`）触发 `read_f32 返回未分类错误: Internal`；本地重放同一文件必现，而改动前的 `5ac112e` 上同一输入毫秒级正常退出——回归确认。
+- 成因：free-format（C-47）帧长来自相邻同步字间距，间距可以小于帧头本身（样本里 5 字节）。`decode_attempt` 的旧守卫写死 `len <= 4`，而 `payload_start = header_and_crc()`；`payload_start > len` 时 `frame_buf.get(payload_start..len)` 返回 `None`，`.ok_or(DecodeError::Internal)` 把"输入坏"报成了"内部错误"。
+- 定位手法（可复用）：在临时工作树里把核心库所有 `.ok_or(DecodeError::Internal)?` 临时改成 `.unwrap_or_else(|| panic!("INTLOC file:line"))`（`?` 无法从 `!` 转换，`ok_or_else + ?` 编译不过），再用 `cargo fuzz run decode_probe <样本>` 重放——panic 位置直接给出 `mp3.rs:409`。
+- 处置：`decode_attempt` 的守卫由 `len <= 4` 改为 `len <= hdr.header_and_crc()`（`scan_one` 本来就是这么写的）；`examples/mp3scan.rs` 同类越界（`frame.len() - 4` 下溢成 0 后 `frame[..4]` panic）加一条 `frame_len <= header_and_crc()` 拒绝。回归用例 `tests/mp3.rs::free_format_short_frame_len_is_invalid_data`。
+- 必守：凡"由码流推出的长度"都不能假设它 > 头部长度；守卫要用 `header_and_crc()` 这类由头部自身算出的量，不要写死 4/6。`Internal` 在 fuzz 目标是硬失败，任何可达路径都必须归到 `InvalidData`/`Unsupported`。
+- 必守：`.ok_or(DecodeError::Internal)` 只允许放在"前面的守卫已经证明不可能"的位置；新增任何长度来源，先回头检查这些守卫还成不成立。
+- 关联：`mp3.rs::decode_attempt`、`examples/mp3scan.rs`、`tests/mp3.rs`、CI run `50618497406`（crash-`d9c233be…`，22 B）。

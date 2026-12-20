@@ -556,6 +556,33 @@ fn free_format_inconsistent_spacing_rejected() {
 }
 
 #[test]
+fn free_format_short_frame_len_is_invalid_data() {
+    // CI fuzz 抓到的回归：free-format 间距短到装不下帧头（5 字节）时，
+    // `payload_start > len` 会落到 Internal；必须归为输入坏（InvalidData）或干净结束。
+    let mut data = Vec::new();
+    for _ in 0..3 {
+        data.extend_from_slice(&[0xFF, 0xFB, 0x03, 0x03]);
+        data.push(0x00);
+    }
+    data.extend_from_slice(&[0xFF, 0xFB, 0x03, 0x03, 0x4F]);
+    let mut d = Mp3Decoder::new();
+    let mut buf = vec![0.0f32; 1152 * 2];
+    match d.open(Box::new(BytesSource::new(Arc::from(data)))) {
+        Ok(()) => loop {
+            match d.read_f32(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    assert_ne!(e, DecodeError::Internal, "坏输入不得报 Internal：{e:?}");
+                    break;
+                }
+            }
+        },
+        Err(e) => assert_ne!(e, DecodeError::Internal, "坏输入不得报 Internal：{e:?}"),
+    }
+}
+
+#[test]
 fn free_format_on_stream_source_unsupported() {
     // 不可 seek 时无法回退重解，free-format 只能明确拒绝（不是部分解码）。
     let mut rest = free_format_stream(500, 4);

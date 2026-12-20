@@ -39,6 +39,9 @@ fn main() -> Result<(), String> {
         return Err("首帧不完整".into());
     }
     let header = FrameHeader::parse(raw).map_err(|e| format!("{e:?}"))?;
+    if header.frame_len <= header.header_and_crc() {
+        return Err("首帧帧长小于帧头（free-format 间距不可信）".into());
+    }
     let mut frame = vec![0u8; header.frame_len];
     frame[..4].copy_from_slice(&raw);
     let rest = frame.len() - 4;
