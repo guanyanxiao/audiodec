@@ -9,14 +9,14 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **seek 精确性**：34 个文件 × 10 个落点 = **331 次比对全等**（含 0、块边界、块内、中点、末帧），返回值即实际落点。
 - 工具：`cargo run -p audiodec --example rawdump -- <file> [seek_frame]` 输出与 `flac -d --force-raw-format` 同口径的裸 PCM。
 
-本地门禁（fmt / clippy -D warnings / build / test **62 项** / doc / no_std）全绿。M0 立项冻结见 tag `docs-v1.4-signed`。
+本地门禁（fmt / clippy -D warnings / build / test **201 项** / doc / no_std）全绿。M0 立项冻结见 tag `docs-v1.4-signed`。
 
 ## 支持的格式（1.0 目标）
 
 | 格式 | 语法 | 级别 | 明确排除 |
 |---|---|---|---|
 | WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE；RIFX 大端；RF64/BW64；ALaw/µLaw | 完整 | ADPCM、MP3-in-WAV、RIFX 下的 EXTENSIBLE |
-| FLAC | 原生 FLAC（RFC 9639） | 完整 | Ogg-FLAC、bps > 32 |
+| FLAC | 原生 FLAC（RFC 9639）+ **Ogg-FLAC**（Ogg 页层 + RFC 5334 映射，C-49） | 完整 | Ogg-Vorbis/Opus、bps > 32、Ogg-FLAC 的帧跨包/多流续接（C-49） |
 | MP3 | MPEG-1/2/2.5 **Layer III** | 解码完整（bit-exact 对拍）+ 统一入口/FFI 已接 + **采样精确 `seek`**（位储器预热）+ **坏帧重同步**（≤64 KiB 内重找同步字）+ Xing/Info/**VBRI** 索引帧整帧跳过 + **free-format**（帧长按同步字间距探测，C-47） | Layer I/II；无 Xing/VBRI 时不给时长 |
 | AAC | ADTS / **LATM·LOAS** / **LC profile**（ADIF 不支持，见 09 C-40） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ LOAS 切帧（`StreamMuxConfig` 单节目单层 CBR，payload 按位重对齐，C-48）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **探测层与统一入口已接**（ADTS 两帧头判据见 05 T93，LATM 三判据见 C-48） | SBR/PS（HE-AAC）、MP4 封装、多节目/多层/CRC 的 LATM；单帧流与 ADIF 探测不出 |
 

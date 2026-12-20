@@ -10,7 +10,7 @@
 use std::io::{self, Write};
 
 use audiodec::core::probe::{probe, Format};
-use audiodec::core::{Decoder, FlacDecoder, WavDecoder};
+use audiodec::core::{Decoder, FlacDecoder, OggFlacDecoder, WavDecoder};
 use audiodec::io::FileSource;
 
 fn main() -> Result<(), String> {
@@ -25,6 +25,7 @@ fn main() -> Result<(), String> {
     let format = probe(&mut src).map_err(|e| format!("{e:?}"))?;
     let mut decoder: Box<dyn Decoder> = match format {
         Format::Flac => Box::new(FlacDecoder::new()),
+        Format::OggFlac => Box::new(OggFlacDecoder::new()),
         Format::Wav => Box::new(WavDecoder::new()),
         other => return Err(format!("{} 暂不支持", other.as_str())),
     };

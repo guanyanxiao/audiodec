@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.35 | 2026-12-20 | 第十编（新增 T106/T107） | T106：Ogg-FLAC 四坑（头部包收在页尾、坏页被 T23 重同步吞成"流结束"需毒化、帧跨包判据=包首帧同步、granule 不参与判定）；T107：G4 173.9% 是口径累计而非门禁失败 | `tools/flacref/run_ogg.sh` 三组逐字节对拍；09 C-49 |
 | v1.34 | 2026-12-18 | T104（新增，未修）、T103（残余定性更正） | VBRI 索引帧未纳入 `index_skip`，交付恒多一帧，按**已知缺陷**登记（非"未对拍的不确定"），1.0 不修、1.x 补样本后修；T103 残余只留"不可 seek 流"一条（已知限制） | 项目所有者 2026-12-18 签字：定性必须区分"设计边界"与"已知会错"；语料无 VBRI 样本 |
 | v1.33 | 2026-12-18 | T103（补残余边界、State 定稿） | T103 处置已完成，补记两条残余边界：不可 seek 流不解析索引/tag（索引帧按静音输出、长度 `None`）、VBRI 索引帧未纳入 `index_skip`（无样本、未对拍）；两者不影响六样本与 ffmpeg/minimp3 高层逐字节一致 | 09 C-41 补注；`decoder_forward_only_on_stream_source` 断言 `get_total_frames() == None` |
 | v1.32 | 2026-12-18 | T102（处置完成）、T103（新增） | T102 按 09 C-41 路线 B 实现：Xing/Info 索引帧无条件跳过；T103 登记 LAME/Lavc 扩展解析三处错误（magic 只认 LAME、偏移 25..27、漏 529 补偿）+ `skip_out` 单位错误 + padding 截断边界错误，均已修；六样本输出与 ffmpeg/minimp3 高层一致 | `tools/mp3ref/run_gapless.sh`；`cargo test -p audiodec-core --test mp3` |
@@ -893,3 +894,23 @@
 - 必守：拿到真实编码器产物后，先用"切分是否每步都落在同步字上"证明切分对，再谈内容对；否则后面所有对拍都在验证一个错误的前提（本轮就是先错模型、后靠 ffmpeg 源码才纠正）。
 - 关联：`audiodec-core/src/decoders/aac/{latm.rs,decoder.rs}`、`tests/aac.rs::latm_*`、`tools/aacref/run_latm.sh`。
 
+### T106 Ogg-FLAC 的四个坑：音频起点、坏页被吞、帧跨包判据、granule 不参与判定 `[V]`
+
+- 现象与成因（按踩到的先后）：
+  1. **头部包正好收在页尾**：ffmpeg 的 `-f ogg` 把 `VORBIS_COMMENT` 单独放一页，音频从下一页开始；第一版实现把"当前页 + 当前体偏移"直接当成音频起点，`bound_index_of(body_len)` 找不到包边界，`open` 直接 `InvalidData`。处置：解析完头部后把游标归一到**下一个非空页的包边界**，再记录 `mark`（页物理偏移 + 体内偏移），索引扫描后才回位。
+  2. **坏页会被 FLAC 的坏帧重同步吞掉**：页 CRC 不符时容器层返回 `InvalidData`，而 `FlacDecoder` 的 T23 重同步把 `InvalidData` 当"坏帧"处理——跳过 1 字节重找同步字，最后以 EOF 收场，用户看到的是**静默截断**（实测：把末页页体翻 1 个字节，未加毒化前只解出第一帧、`read` 一路返回成功）。处置：容器层一旦判定结构坏就置 `poisoned`，之后每次 `read` 都回 `SourceError::Malformed`，上层无法靠重同步绕过。
+  3. **"帧跨包"不需要知道帧长也能判**：映射要求每个音频包是完整帧，所以"包首两字节必须是帧同步（`0xFF` + `(b1 & 0xFE) == 0xF8`）"就是充分判据——帧跨包时后一包必然起于帧中间。概率性漏判（包边界恰好落在伪同步字上，约 1/8192）由帧 CRC-16 兜底。
+  4. **granule position 不参与判定**：C-49 原草案写"只做一致性核对"，实现时确认这只能是死代码（容器层只搬字节，不数样本，核对结果无处落地），故**收窄为不使用**：时长一律取 STREAMINFO，页 granule 异常不构成错误。这一点已在 C-49 正文与 09 修订记录里注明。
+- 处置落点：`audiodec-core/src/decoders/flac/ogg.rs`（`OggFlacSource` / `OggFlacDecoder`）、`probe.rs::probe_ogg_flac`、`error.rs`（新增 `SourceError::Malformed`，映射回 `InvalidData`）。
+- 实测：ffmpeg 产物三组（44.1k/2ch/16、48k/1ch/16、96k/2ch/24）与 ffmpeg 解码、与同源原生 FLAC 全部**逐字节相同**；采样级 `seek(22050)` 落点与顺序解码尾部逐字节相同（`tools/flacref/run_ogg.sh`）。
+- 必守：把"容器"寄居在数据源层复用既有解码器时，**容器层的结构错误必须是终态**，否则会被下层为容错设计的重同步机制降级成"正常结束"。
+- 必守：`SourceError` 是数据源与解码器之间的窄接口，容器层要用它上报"数据自己坏了"，就必须有一个明确的变体（本轮加 `Malformed`），不能借 `Io` 冒充——`Io` 会让 ABI 错误串变成 `io`，把"文件坏了"误报成"读盘失败"。
+- 关联：`tools/flacref/run_ogg.sh`、`tests/flac.rs::ogg_flac_*`（10 例）、`tests/fuzz_smoke.rs::mutated_ogg_flac_never_panics`、`fuzz/seeds/probe/07_ogg_flac.oga`。
+
+### T107 G4 的 173.9% 是"口径累计"，不是门禁失败 `[V]`
+
+- 现象：`fuzz/fuzz_budget.tsv` 的 G4 累计已到 450,830 s / 259,200 s（**173.9%**），容易被后人读成"跑超了、是不是失败了"。
+- 口径：G4 是**下限门槛**（≥72 CPU 小时）且按"全项目各 target 真实秒数相加"累计；手动 `workflow_dispatch` 的完整分片也计入时长（03 8.2）。超出部分不构成违规，也不下调门槛。
+- 唯一"失败"形态是：出现 crash/卡死、或 30 秒不返回（03 8.2、09 C-31）。当前台账零 crash、零 artifact。
+- 必守：读 G4 只看"是否 ≥ 门槛"，比例超过 100% 属正常累计；要判断健康度看"连续 3 夜零新覆盖单元"与 crash 记录，不看百分比。
+- 关联：`xtask fuzz-budget`、`fuzz/fuzz_budget.tsv`、00 第五编配额注。

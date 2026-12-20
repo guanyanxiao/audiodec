@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use audiodec_core::{
     probe, AacDecoder, BytesSource, DecodeError, Decoder, FlacDecoder, Format, Mp3Decoder,
-    WavDecoder,
+    OggFlacDecoder, WavDecoder,
 };
 use audiodec_fuzz::{call_budget_us, FLOOR_US};
 use libfuzzer_sys::fuzz_target;
@@ -50,6 +50,7 @@ fuzz_target!(|data: &[u8]| {
         Format::Flac => Box::new(FlacDecoder::new()),
         Format::Mp3 => Box::new(Mp3Decoder::new()),
         Format::Aac => Box::new(AacDecoder::new()),
+        Format::OggFlac => Box::new(OggFlacDecoder::new()),
     };
     if let Err(err) = dec.open(Box::new(BytesSource::new(Arc::from(data)))) {
         assert!(classified(err), "open 返回未分类错误: {err:?}");

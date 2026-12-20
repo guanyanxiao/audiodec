@@ -5,8 +5,8 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 可解码 | WAV（PCM 8/16/24/32-bit、float 32/64）、FLAC（16/20/24 bit）、MP3（Layer III）、AAC-LC（ADTS） |
-| 明确不支持 | ADIF 容器、AAC 的 SBR/PS（HE-AAC）、LATM/LOAS、MP4 封装、MP3 Layer I/II、free-format 码率；不做编码 |
+| 可解码 | WAV（PCM 8/16/24/32-bit、float 32/64）、FLAC（16/20/24 bit）、**FLAC-in-Ogg（.oga/.ogg）**、MP3（Layer III）、AAC-LC（ADTS、LATM/LOAS） |
+| 明确不支持 | ADIF 容器、AAC 的 SBR/PS（HE-AAC）、MP4 封装、Ogg 里的 Vorbis/Opus、多节目/多层 LATM、MP3 Layer I/II；不做编码 |
 | C ABI | ABI 版本 1，手写头文件 `audio_decoder.h`，无 bindgen，C11 可直接用 |
 | 许可 | 无，保留所有权利，未授予使用许可；MP3 数值表取自 minimp3（CC0 1.0）的数据，算法独立重写，见包内 `NOTICE` |
 
@@ -115,6 +115,8 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 5. **同一个 ctx 不得并发使用、不得跨线程迁移**；不同 ctx 之间互不影响。
 6. **错误串指针归库所有**：`audio_decoder_last_error` 的返回值禁止 `free`，下一次调用后失效。
    错误串格式是 `FORMAT:op:reason_code[ detail]`，其中 `reason_code` 稳定不变，可以拿来做判断。
+   容器结构损坏（例如 Ogg 页 CRC 不符）报 `malformed`，与读盘失败的 `io` 区分开；Ogg 里是 Vorbis/Opus 时
+   格式标签为 `OGGFLAC`、`reason_code` 为 `unsupported`（"容器认得、编解码不认"，不是文件坏了）。
 
 ---
 

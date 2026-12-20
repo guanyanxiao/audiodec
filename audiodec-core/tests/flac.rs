@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use audiodec_core::{
-    probe, AudioSource, BytesSource, DecodeError, Decoder, FlacDecoder, Format, PcmFormat,
-    SeekFrom, SourceError,
+    probe, AudioSource, BytesSource, DecodeError, Decoder, FlacDecoder, Format, OggFlacDecoder,
+    PcmFormat, SeekFrom, SourceError,
 };
 
 /// 每次 `read` 最多交付 `cap` 字节的包装源：逼出帧内多次 refill（C-06 缓冲路径）。
@@ -627,4 +627,301 @@ fn frame_survives_tiny_reads() {
     assert_eq!(&buf[..2], &[1000, 600]);
     assert_eq!(&buf[32..34], &[-5, -14]);
     assert_eq!(d.crc_error_count(), 0);
+}
+
+// ---------- Ogg-FLAC（09 C-49） ----------
+
+/// 页 CRC-32（poly `0x04C11DB7`、初值 0、不反射、不终异或）。
+fn ogg_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for b in bytes {
+        crc ^= u32::from(*b) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// 包长 → 段表（255 续，末尾 <255 收尾；长度为 255 的整数倍时补 0 段）。
+fn lacing(len: usize) -> Vec<u8> {
+    let mut seg = Vec::new();
+    let mut rest = len;
+    while rest >= 255 {
+        seg.push(255);
+        rest -= 255;
+    }
+    seg.push(rest as u8);
+    seg
+}
+
+/// 一页装若干个完整的包。
+fn ogg_page(serial: u32, seq: u32, header_type: u8, granule: u64, pkts: &[&[u8]]) -> Vec<u8> {
+    let mut seg = Vec::new();
+    let mut body = Vec::new();
+    for p in pkts {
+        seg.extend(lacing(p.len()));
+        body.extend_from_slice(p);
+    }
+    let mut page = Vec::new();
+    page.extend_from_slice(b"OggS");
+    page.push(0); // version
+    page.push(header_type);
+    page.extend_from_slice(&granule.to_le_bytes());
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&seq.to_le_bytes());
+    page.extend_from_slice(&0u32.to_le_bytes()); // CRC 占位
+    page.push(seg.len() as u8);
+    page.extend_from_slice(&seg);
+    page.extend_from_slice(&body);
+    let crc = ogg_crc32(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+fn ogg_first_packet(total: u64) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&[0x7F, b'F', b'L', b'A', b'C', 1, 0]);
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // 头部包数（含本条之后的 1 条）
+    pkt.extend_from_slice(b"fLaC");
+    pkt.extend_from_slice(&last_flag(streaminfo_block(16, 16, 44_100, 2, 16, total)));
+    pkt
+}
+
+/// 每帧一包、每包一页的 Ogg-FLAC。
+fn ogg_flac_file(frames: &[Vec<u8>], total: u64) -> Vec<u8> {
+    let first = ogg_first_packet(total);
+    let comment = b"\x84\x00\x00\x00ogg-flac-test".to_vec();
+    let mut out = ogg_page(7, 0, 0x02, 0, &[&first]);
+    out.extend(ogg_page(7, 1, 0, 0, &[&comment]));
+    let mut gran = 0u64;
+    for (seq, f) in (2u32..).zip(frames.iter()) {
+        gran += 16;
+        out.extend(ogg_page(7, seq, 0, gran, &[f]));
+    }
+    out
+}
+
+fn two_constant_frames() -> Vec<Vec<u8>> {
+    vec![
+        frame(
+            frame_header(1, 0, 0, 16),
+            &[subframe_constant(1000, 16), subframe_constant(-1000, 16)],
+        ),
+        frame(
+            frame_header(1, 0, 1, 16),
+            &[subframe_constant(7, 16), subframe_constant(-7, 16)],
+        ),
+    ]
+}
+
+fn drain(d: &mut dyn Decoder) -> (Vec<i16>, Option<DecodeError>) {
+    let mut out = Vec::new();
+    let mut buf = [0i16; 16];
+    loop {
+        match d.read_i16(&mut buf) {
+            Ok(0) => return (out, None),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) => return (out, Some(err)),
+        }
+    }
+}
+
+fn open_ogg(data: Vec<u8>) -> OggFlacDecoder {
+    let mut d = OggFlacDecoder::new();
+    d.open(Box::new(BytesSource::new(Arc::from(data.as_slice()))))
+        .expect("open 应成功");
+    d
+}
+
+#[test]
+fn ogg_flac_probe_recognises_stream() {
+    let data = ogg_flac_file(&two_constant_frames(), 32);
+    let mut src = BytesSource::new(Arc::from(data.as_slice()));
+    assert_eq!(probe(&mut src).expect("probe"), Format::OggFlac);
+    assert_eq!(Format::OggFlac.as_str(), "OGGFLAC");
+}
+
+#[test]
+fn ogg_flac_matches_native_pcm() {
+    let frames = two_constant_frames();
+    let native = file(vec![streaminfo_block(16, 16, 44_100, 2, 16, 32)], &frames);
+    let ogg = ogg_flac_file(&frames, 32);
+
+    let (native_pcm, err) = drain(&mut open(native));
+    assert!(err.is_none());
+    let mut d = open_ogg(ogg);
+    let (ogg_pcm, err) = drain(&mut d);
+    assert!(err.is_none());
+    assert_eq!(ogg_pcm, native_pcm);
+    assert_eq!(ogg_pcm.len(), 64);
+    assert_eq!(&ogg_pcm[..2], &[1000, -1000]);
+    assert_eq!(d.get_position(), 32);
+}
+
+#[test]
+fn ogg_flac_seek_matches_sequential() {
+    let frames = two_constant_frames();
+    let mut d = open_ogg(ogg_flac_file(&frames, 32));
+    let (all, err) = drain(&mut d);
+    assert!(err.is_none());
+
+    assert_eq!(d.seek(16).expect("seek"), 16);
+    let (tail, err) = drain(&mut d);
+    assert!(err.is_none());
+    assert_eq!(tail, all[32..]);
+    // 回到 0 再读一遍，必须仍是全量。
+    assert_eq!(d.seek(0).expect("seek"), 0);
+    let (again, err) = drain(&mut d);
+    assert!(err.is_none());
+    assert_eq!(again, all);
+}
+
+#[test]
+fn ogg_flac_packet_carries_two_frames() {
+    let frames = two_constant_frames();
+    let mut packed = frames[0].clone();
+    packed.extend_from_slice(&frames[1]);
+    let first = ogg_first_packet(32);
+    let mut data = ogg_page(7, 0, 0x02, 0, &[&first]);
+    data.extend(ogg_page(7, 1, 0, 0, &[b"comment"]));
+    data.extend(ogg_page(7, 2, 0, 32, &[&packed]));
+
+    let mut d = open_ogg(data);
+    let (pcm, err) = drain(&mut d);
+    assert!(err.is_none());
+    assert_eq!(pcm.len(), 64);
+    assert_eq!(&pcm[32..34], &[7, -7]);
+}
+
+#[test]
+fn ogg_flac_frame_across_packets_rejected() {
+    let frames = two_constant_frames();
+    let frame = &frames[0];
+    let (head, tail) = frame.split_at(7);
+    assert!(
+        !(head.len() >= 2 && tail[0] == 0xFF && (head[1] & 0xFE) == 0xF8),
+        "切分点必须落在帧中间（判据靠包首不是同步字）"
+    );
+    let first = ogg_first_packet(16);
+    let mut data = ogg_page(7, 0, 0x02, 0, &[&first]);
+    data.extend(ogg_page(7, 1, 0, 0, &[b"comment"]));
+    // 一个包一页，帧被拆成两个包 → 第二个包起于帧中间。
+    data.extend(ogg_page(7, 2, 0, 0, &[head]));
+    data.extend(ogg_page(7, 3, 0, 16, &[tail]));
+
+    let mut d = open_ogg(data);
+    let (_, err) = drain(&mut d);
+    assert_eq!(err, Some(DecodeError::InvalidData));
+}
+
+#[test]
+fn ogg_flac_bad_page_crc_rejected() {
+    let mut data = ogg_flac_file(&two_constant_frames(), 32);
+    // 定位最后一页，翻转它页体内（段表之后）的一个字节：CRC 必然不符。
+    let page = data
+        .windows(4)
+        .rposition(|w| w == b"OggS")
+        .expect("至少有一个页");
+    let nseg = usize::from(data[page + 26]);
+    let at = page + 27 + nseg + 2;
+    assert!(at < data.len(), "必须落在页体内");
+    data[at] ^= 0x40;
+    let mut d = open_ogg(data);
+    let (_, err) = drain(&mut d);
+    assert_eq!(err, Some(DecodeError::InvalidData));
+}
+
+#[test]
+fn ogg_flac_first_page_crc_rejected_at_open() {
+    let mut data = ogg_flac_file(&two_constant_frames(), 32);
+    data[40] ^= 0xFF; // 落在首包 STREAMINFO 区
+    let mut d = OggFlacDecoder::new();
+    let err = d
+        .open(Box::new(BytesSource::new(Arc::from(data.as_slice()))))
+        .expect_err("CRC 坏必须在 open 阶段就拒");
+    assert_eq!(err, DecodeError::InvalidData);
+}
+
+#[test]
+fn ogg_flac_rejects_vorbis() {
+    // 首包是 Vorbis 标识头：容器认得、编解码不认 → Unsupported。
+    let vorbis = b"\x01vorbis\x00\x00\x00\x00".to_vec();
+    let data = ogg_page(3, 0, 0x02, 0, &[&vorbis]);
+    let mut src = BytesSource::new(Arc::from(data.as_slice()));
+    assert_eq!(
+        probe(&mut src).expect_err("Vorbis 不支持"),
+        DecodeError::Unsupported
+    );
+    let mut d = OggFlacDecoder::new();
+    let err = d
+        .open(Box::new(BytesSource::new(Arc::from(data.as_slice()))))
+        .expect_err("Vorbis 不支持");
+    assert_eq!(err, DecodeError::Unsupported);
+}
+
+#[test]
+fn ogg_flac_truncated_tail_ends_cleanly() {
+    let frames = two_constant_frames();
+    let mut data = ogg_flac_file(&frames, 32);
+    let cut = data.len() - 20; // 砍掉最后一页的尾巴
+    data.truncate(cut);
+    let mut d = open_ogg(data);
+    let (pcm, err) = drain(&mut d);
+    assert!(err.is_none(), "残页按流结束处理，不报错");
+    // 首帧（16 帧 × 2 声道）仍应解出。
+    assert_eq!(pcm.len(), 32);
+    assert_eq!(&pcm[..2], &[1000, -1000]);
+}
+
+/// 不可 seek 的源：只能顺序读。
+struct ForwardOnly {
+    inner: BytesSource,
+}
+
+impl AudioSource for ForwardOnly {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+        self.inner.read(buf)
+    }
+
+    fn seek(&mut self, _pos: SeekFrom) -> Result<u64, SourceError> {
+        Err(SourceError::Unsupported)
+    }
+
+    fn position(&self) -> u64 {
+        self.inner.position()
+    }
+
+    fn len_hint(&self) -> Option<u64> {
+        None
+    }
+
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn peek(&mut self, _buf: &mut [u8]) -> Result<usize, SourceError> {
+        Err(SourceError::Unsupported)
+    }
+}
+
+#[test]
+fn ogg_flac_on_forward_only_source() {
+    let frames = two_constant_frames();
+    let data = ogg_flac_file(&frames, 32);
+    let mut d = OggFlacDecoder::new();
+    d.open(Box::new(ForwardOnly {
+        inner: BytesSource::new(Arc::from(data.as_slice())),
+    }))
+    .expect("顺序源也应能打开");
+
+    let (pcm, err) = drain(&mut d);
+    assert!(err.is_none());
+    assert_eq!(pcm.len(), 64);
+    // 不可 seek 的源：按契约拒绝定位。
+    assert_eq!(d.seek(16), Err(DecodeError::Unsupported));
 }

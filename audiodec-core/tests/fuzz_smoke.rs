@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use audiodec_core::{probe, AacDecoder, BytesSource, DecodeError, Decoder, WavDecoder};
+use audiodec_core::{
+    probe, AacDecoder, BytesSource, DecodeError, Decoder, OggFlacDecoder, WavDecoder,
+};
 
 fn next(state: &mut u64) -> u64 {
     // xorshift64*：无依赖、可复现。
@@ -346,7 +348,7 @@ fn base_latm() -> Vec<u8> {
     out
 }
 
-/// 与 [`mutate`] 同一套变异，但驱动"任意容器解码器"（本轮为 AAC 的 ADTS/LATM）。
+/// 与 [`mutate`] 同一套变异，但驱动"任意容器解码器"（AAC 的 ADTS/LATM、Ogg-FLAC）。
 fn mutate_container<D: Decoder>(
     base: &[u8],
     rounds: u32,
@@ -418,6 +420,26 @@ fn mutate_container<D: Decoder>(
 /// AAC 两条容器路径的变异回归（ADTS / LATM）。
 fn mutate_aac(base: &[u8], rounds: u32, seed: u64, tag: &str) {
     mutate_container(base, rounds, seed, tag, AacDecoder::new);
+}
+
+/// Ogg-FLAC 基线取自仓库里的探针种子：Ogg 页层 + FLAC 映射一起变异（09 C-49）。
+fn base_ogg_flac() -> Vec<u8> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fuzz/seeds/probe/07_ogg_flac.oga"
+    );
+    std::fs::read(path).expect("探针种子必须存在：fuzz/seeds/probe/07_ogg_flac.oga")
+}
+
+#[test]
+fn mutated_ogg_flac_never_panics() {
+    mutate_container(
+        &base_ogg_flac(),
+        8_000,
+        0x0C6F_1A44_0000_0001,
+        "ogg-flac",
+        OggFlacDecoder::new,
+    );
 }
 
 #[test]

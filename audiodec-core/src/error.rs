@@ -16,6 +16,8 @@ pub enum SourceError {
     OutOfMemory,
     /// 触达我方预算上限。
     LimitExceeded,
+    /// 数据源自己解析出的结构错误（容器层，例如 Ogg 页 CRC 不符，C-49）。
+    Malformed,
 }
 
 impl SourceError {
@@ -27,6 +29,7 @@ impl SourceError {
             Self::InvalidPos => "invalid_pos",
             Self::OutOfMemory => "out_of_memory",
             Self::LimitExceeded => "limit_exceeded",
+            Self::Malformed => "malformed",
         }
     }
 }
@@ -88,6 +91,7 @@ impl DecodeError {
             SourceError::InvalidPos => Self::InvalidArg,
             SourceError::OutOfMemory => Self::OutOfMemory,
             SourceError::LimitExceeded => Self::LimitExceeded,
+            SourceError::Malformed => Self::InvalidData,
         }
     }
 }

@@ -9,7 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use audiodec::core::{
-    probe, AacDecoder, Decoder, FlacDecoder, Format, Mp3Decoder, PcmFormat, WavDecoder,
+    probe, AacDecoder, Decoder, FlacDecoder, Format, Mp3Decoder, OggFlacDecoder, PcmFormat,
+    WavDecoder,
 };
 use audiodec::io::FileSource;
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
@@ -36,6 +37,7 @@ fn open(path: &Path) -> (Box<dyn Decoder>, PcmFormat) {
         Format::Flac => Box::new(FlacDecoder::new()),
         Format::Mp3 => Box::new(Mp3Decoder::new()),
         Format::Aac => Box::new(AacDecoder::new()),
+        Format::OggFlac => Box::new(OggFlacDecoder::new()),
     };
     let src = FileSource::open(path).expect("素材必须可读");
     dec.open(Box::new(src)).expect("open 必须成功");

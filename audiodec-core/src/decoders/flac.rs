@@ -2,7 +2,14 @@
 //!
 //! 覆盖：STREAMINFO / SEEKTABLE、固定块与可变块、CONSTANT / VERBATIM / FIXED / LPC 子帧、
 //! 左/侧 · 右/侧 · 中/侧声道还原、帧头 CRC-8 与帧尾 CRC-16（C-25）、unary/rice 防御上限。
-//! 不做：MD5 全流校验（README 已声明）、Ogg-FLAC、`bps > 32`。
+//! 不做：MD5 全流校验（README 已声明）、`bps > 32`。
+//!
+//! Ogg 容器里的 FLAC 映射见 [`ogg`]（09 C-49）：容器只负责把字节拼成原生 FLAC 流，
+//! 解码仍走本模块，逻辑零复制。
+
+pub mod ogg;
+
+pub use ogg::{OggFlacDecoder, OggFlacSource};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

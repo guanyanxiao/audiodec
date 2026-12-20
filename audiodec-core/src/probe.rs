@@ -13,7 +13,7 @@ use crate::decoders::mp3::{id3v2_len, parse_header, ID3_MAX_TAG};
 use crate::error::DecodeError;
 use crate::source::{AudioSource, SeekFrom};
 
-/// 1.0 支持的四种格式。
+/// 支持的格式（4 种编解码 + 1 种容器映射）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     /// RIFF/WAVE。
@@ -24,6 +24,8 @@ pub enum Format {
     Mp3,
     /// ADTS / ADIF，LC profile。
     Aac,
+    /// Ogg 容器里的 FLAC 映射（09 C-49）；编解码仍是 FLAC。
+    OggFlac,
 }
 
 impl Format {
@@ -34,6 +36,7 @@ impl Format {
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
             Self::Aac => "AAC",
+            Self::OggFlac => "OGGFLAC",
         }
     }
 }
@@ -69,6 +72,7 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
             }
         }
         b"fLaC" => Ok(Format::Flac),
+        b"OggS" => probe_ogg_flac(src),
         _ => {
             let head = head.get(..n).ok_or(DecodeError::Internal)?;
             match probe_mpeg_audio(src, head) {
@@ -80,6 +84,30 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
                 Err(e) => Err(e),
             }
         }
+    }
+}
+
+/// Ogg-FLAC 判据（09 C-49 第 9 项）：`OggS` + 首个完整包是 `\x7fFLAC`。
+///
+/// `OggS` 但不是 FLAC 映射（Vorbis/Opus）一律 `Unsupported`——容器认得、编解码不认，
+/// 必须与"不是 Ogg"区分开。
+fn probe_ogg_flac(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
+    let mut buf = [0u8; 27 + 255 + 5];
+    let n = src.peek(&mut buf).map_err(DecodeError::from_source)?;
+    let hdr = buf.get(..n.min(27)).ok_or(DecodeError::InvalidData)?;
+    if hdr.get(..4) != Some(b"OggS".as_slice()) {
+        return Err(DecodeError::InvalidData);
+    }
+    if hdr.get(4).copied() != Some(0) {
+        return Err(DecodeError::Unsupported);
+    }
+    let nseg = usize::from(hdr.get(26).copied().ok_or(DecodeError::InvalidData)?);
+    let body = 27usize.checked_add(nseg).ok_or(DecodeError::Internal)?;
+    let id = buf.get(body..body + 5).ok_or(DecodeError::Unsupported)?;
+    if id == [0x7F, b'F', b'L', b'A', b'C'] {
+        Ok(Format::OggFlac)
+    } else {
+        Err(DecodeError::Unsupported)
     }
 }
 
