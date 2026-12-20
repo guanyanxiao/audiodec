@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.37 | 2026-12-20 | 第十编（新增 T109） | T109：HE-AAC 的 SBR 藏在 `fill_element` 里，按 LC 解不报错但只出半带宽（本库 442,368 帧@22,050 Hz vs ffmpeg 884,736 帧@44,100 Hz，SNR −2.17 dB）；判据=命中 `EXT_SBR_DATA`/`EXT_SBR_DATA_CRC` 即拒 | 09 C-51 签字；真实产物 `ct_nero-heaac.mp4` 实测 |
 | v1.36 | 2026-12-20 | 第十编（新增 T108） | T108：free-format 帧长可短于帧头，`decode_attempt` 守卫写死 4 导致 `payload_start > len` 落到 Internal；改为按 `header_and_crc()` 判，并修 `mp3scan` 同类越界 | CI fuzz run 50618497406 crash 样本重放；`tests/mp3.rs::free_format_short_frame_len_is_invalid_data` |
 | v1.35 | 2026-12-20 | 第十编（新增 T106/T107） | T106：Ogg-FLAC 四坑（头部包收在页尾、坏页被 T23 重同步吞成"流结束"需毒化、帧跨包判据=包首帧同步、granule 不参与判定）；T107：G4 173.9% 是口径累计而非门禁失败 | `tools/flacref/run_ogg.sh` 三组逐字节对拍；09 C-49 |
 | v1.34 | 2026-12-18 | T104（新增，未修）、T103（残余定性更正） | VBRI 索引帧未纳入 `index_skip`，交付恒多一帧，按**已知缺陷**登记（非"未对拍的不确定"），1.0 不修、1.x 补样本后修；T103 残余只留"不可 seek 流"一条（已知限制） | 项目所有者 2026-12-18 签字：定性必须区分"设计边界"与"已知会错"；语料无 VBRI 样本 |
@@ -925,3 +926,13 @@
 - 必守：凡"由码流推出的长度"都不能假设它 > 头部长度；守卫要用 `header_and_crc()` 这类由头部自身算出的量，不要写死 4/6。`Internal` 在 fuzz 目标是硬失败，任何可达路径都必须归到 `InvalidData`/`Unsupported`。
 - 必守：`.ok_or(DecodeError::Internal)` 只允许放在"前面的守卫已经证明不可能"的位置；新增任何长度来源，先回头检查这些守卫还成不成立。
 - 关联：`mp3.rs::decode_attempt`、`examples/mp3scan.rs`、`tests/mp3.rs`、CI run `50618497406`（crash-`d9c233be…`，22 B）。
+
+### T109 扩展层未识别时"不报错却降质"——比明确不支持更危险 `[V]`
+
+- 现象：拿真实 HE-AAC（SBR）样本喂本库，**不报任何错**：`probe` = ADTS/Aac，解出 442,368 帧，`get_pcm_format().sample_rate` 报 **22,050 Hz**（核心采样率）。而 ffmpeg（带 SBR）解同一文件是 **884,736 帧 / 44,100 Hz**——倍率正好 2.0，按帧对齐（最佳偏移 1,344 帧）后 **SNR −2.17 dB**。也就是说：用户拿到的是"少一半频带、采样率还报错"的音频，而 API 层面一切正常。
+- 成因：HE-AAC 的 SBR 不是独立帧类型，而是塞在 LC 码流的 `fill_element` 里（`EXT_SBR_DATA` 0x0D / `EXT_SBR_DATA_CRC` 0x0E）。解析器按 LC 语法读到 fill 扩展时，若把未知 `extension_type` 当"无关填充"跳过，流照样能解、帧照样出——错误被**语法合法性**掩盖。
+- 判据（必须做）：在 LC 解码路径上扫 `fill_element` 的 `extension_type`，命中 0x0D/0x0E 即 `Unsupported`；错误串要与"一般 AAC 不支持"区分开（拟 `he_aac_unsupported`，C-51 落定）。**不允许**"先按核心解、以后再说"。
+- 处置（09 C-51 签字）：本轮实现"检测即拒"，SBR 模块单独立项、排 C-50 之后；SBR 生效后 `sample_rate` = 核心 ×2、`total_frames` 与帧数 ×2048 对齐。
+- 必守：任何"扩展/可选层"（SBR、PS、PCE 里的扩展、MP4 的 `esds` AOT=5/29）在未实现时都必须**显式拒绝**。判定标准只有一条：**同一份文件，本库输出与主流实现（ffmpeg）能不能对上**——对不上而 API 不报错，就是陷阱，不是"部分支持"。
+- 必守：`get_pcm_format()` 的 `sample_rate` 是契约的一部分。给错采样率的后果比报错严重：调用方会按 22.05k 送声卡/做重采样，产出变速音频且无处告警。
+- 关联：`aac/decoder.rs`（`fill_element` 扫描）、`tests/aac.rs`（HE-AAC 拒绝用例）、09 C-51、实测样本 `ct_nero-heaac.mp4`（163,514 B）→ ADTS 162,606 B（首帧 `ff f1 5c 80 3a 5f fc`）。
