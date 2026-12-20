@@ -63,6 +63,8 @@ pub struct FrameHeader {
     pub i_stereo: bool,
     /// 中/侧立体声标志。
     pub ms_stereo: bool,
+    /// free-format（码率索引 0）：帧长由相邻同步字间距决定，`frame_len` 此时为 0（C-47）。
+    pub free_format: bool,
 }
 
 impl FrameHeader {
@@ -80,7 +82,14 @@ impl FrameHeader {
             sfb_row: 6,
             i_stereo: false,
             ms_stereo: false,
+            free_format: false,
         }
+    }
+
+    /// 补上解析出来的帧长（free-format 用，C-47）。
+    pub const fn with_frame_len(mut self, len: usize) -> Self {
+        self.frame_len = len;
+        self
     }
 
     /// 声道数。
@@ -119,8 +128,10 @@ impl FrameHeader {
         let crc_protected = (b[1] & 1) == 0;
         let bitrate_idx = usize::from(b[2] >> 4);
         let sr_idx = usize::from((b[2] >> 2) & 0x03);
-        if bitrate_idx == 0 || bitrate_idx == 15 || sr_idx == 3 {
-            // free-format / 非法码率 / 保留采样率
+        // 码率索引 0 = free-format：帧长不在头里，由相邻同步字间距决定（C-47）。
+        let free_format = bitrate_idx == 0;
+        if bitrate_idx == 15 || sr_idx == 3 {
+            // 非法码率 / 保留采样率
             return Err(DecodeError::Unsupported);
         }
         let (bitrate_kbps, sample_rate, sfb_row) = if version.is_lsf() {
@@ -153,12 +164,16 @@ impl FrameHeader {
             let sr = SR_M1.get(sr_idx).copied().unwrap_or(0);
             (br, sr, 5 + sr_idx)
         };
-        if bitrate_kbps == 0 || sample_rate == 0 {
+        if sample_rate == 0 || (bitrate_kbps == 0 && !free_format) {
             return Err(DecodeError::Unsupported);
         }
         let padding = usize::from((b[2] >> 1) & 1);
         let coef = if version.is_lsf() { 72 } else { 144 };
-        let frame_len = (coef * bitrate_kbps as usize * 1000 / sample_rate as usize) + padding;
+        let frame_len = if free_format {
+            0
+        } else {
+            (coef * bitrate_kbps as usize * 1000 / sample_rate as usize) + padding
+        };
         let channel_mode = match b[3] >> 6 {
             0b00 => ChannelMode::Stereo,
             0b01 => ChannelMode::Joint,
@@ -195,6 +210,7 @@ impl FrameHeader {
             sfb_row,
             i_stereo: joint && (mode_ext & 1) != 0,
             ms_stereo: joint && (mode_ext & 2) != 0,
+            free_format,
         })
     }
 }

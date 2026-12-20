@@ -90,7 +90,13 @@ fn main() -> Result<(), String> {
         header.bitrate_kbps,
         header.side_info_len,
         header.frame_len,
-        if header.crc_protected { " / crc" } else { "" }
+        if header.free_format {
+            " / free-format（头里没有帧长）"
+        } else if header.crc_protected {
+            " / crc"
+        } else {
+            ""
+        }
     );
     let _ = writeln!(out, "spf         : {}", header.samples_per_frame);
     let _ = writeln!(

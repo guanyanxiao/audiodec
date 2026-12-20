@@ -78,8 +78,11 @@ fn crc_flag_shifts_side_info() {
 fn rejects_non_layer3_free_format_and_reserved() {
     // Layer II（b1 位 2..1 = 10）
     assert!(FrameHeader::parse([0xFF, 0xFD, 0x90, 0x00]).is_err());
-    // free-format（bitrate_idx = 0）
-    assert!(FrameHeader::parse([0xFF, 0xFB, 0x00, 0x00]).is_err());
+    // free-format（bitrate_idx = 0）：自 C-47 起可解析，帧长待定（0）
+    let ff = FrameHeader::parse([0xFF, 0xFB, 0x00, 0x00]).expect("free-format 帧头合法");
+    assert!(ff.free_format);
+    assert_eq!(ff.frame_len, 0);
+    assert_eq!(ff.sample_rate, 44100);
     // 非法码率（bitrate_idx = 1111）
     assert!(FrameHeader::parse([0xFF, 0xFB, 0xF0, 0x00]).is_err());
     // 保留采样率（sr_idx = 11）
@@ -492,6 +495,78 @@ fn decoder_forward_only_on_stream_source() {
     assert_eq!(d.seek(0), Err(DecodeError::Unsupported));
     let fwd = d.seek(5000).expect("前向 seek");
     assert_eq!(fwd, 5000);
+}
+
+// ---- free-format（09 C-47）----
+
+/// 造 free-format 流：每帧 `len` 字节、码率索引 0，载荷全零（解出静音）。
+fn free_format_stream(len: usize, frames: usize) -> Vec<u8> {
+    let header = [0xFFu8, 0xFB, 0x00, 0x00];
+    let mut out = Vec::with_capacity(len * frames);
+    for _ in 0..frames {
+        out.extend_from_slice(&header);
+        out.resize(out.len() + len - 4, 0);
+    }
+    out
+}
+
+fn decode_frames(data: Vec<u8>) -> (Option<u64>, u64) {
+    let mut d = Mp3Decoder::new();
+    d.open(Box::new(BytesSource::new(Arc::from(data))))
+        .expect("open");
+    let total = d.get_total_frames();
+    let mut buf = vec![0.0f32; 1152 * 2];
+    let mut got = 0u64;
+    loop {
+        let n = d.read_f32(&mut buf).expect("read");
+        if n == 0 {
+            break;
+        }
+        got += (n / 2) as u64;
+    }
+    (total, got)
+}
+
+#[test]
+fn free_format_len_comes_from_sync_gap() {
+    for len in [500usize, 1001, 1440] {
+        let (_, got) = decode_frames(free_format_stream(len, 4));
+        assert_eq!(got, 4 * 1152, "帧长 {len}：四帧都要解出来");
+    }
+}
+
+#[test]
+fn free_format_probe_recognises_stream() {
+    let mut src = BytesSource::new(Arc::from(free_format_stream(500, 4)));
+    assert_eq!(probe(&mut src).expect("probe"), Format::Mp3);
+}
+
+#[test]
+fn free_format_inconsistent_spacing_rejected() {
+    // 首帧 500、第二帧 520：第三个同步字不在 帧首+2×500，必须拒绝而不是硬解。
+    let mut data = free_format_stream(500, 1);
+    let second = free_format_stream(520, 1);
+    data.extend_from_slice(&second);
+    data.extend_from_slice(&free_format_stream(500, 2));
+    let mut d = Mp3Decoder::new();
+    let err = d
+        .open(Box::new(BytesSource::new(Arc::from(data))))
+        .expect_err("间距不自洽必须拒绝");
+    assert_eq!(err, DecodeError::InvalidData);
+}
+
+#[test]
+fn free_format_on_stream_source_unsupported() {
+    // 不可 seek 时无法回退重解，free-format 只能明确拒绝（不是部分解码）。
+    let mut rest = free_format_stream(500, 4);
+    let src = audiodec_core::StreamSource::new(Box::new(move |buf: &mut [u8]| {
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        rest.drain(..n);
+        Ok(n)
+    }));
+    let mut d = Mp3Decoder::new();
+    assert_eq!(d.open(Box::new(src)).err(), Some(DecodeError::Unsupported));
 }
 
 // ---- 坏帧重同步（05 T23/T97）----

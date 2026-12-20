@@ -72,6 +72,8 @@ pub struct Mp3Decoder {
     skip_out: u64,
     /// 不可 seek 时 `open()` 已读走、留给 `decode_one` 的首帧头。
     pending: Option<[u8; 4]>,
+    /// free-format 的帧长（由前两帧同步字间距定出，C-47）；0 表示非 free-format。
+    free_len: usize,
 }
 
 /// 解一帧所需的状态（从 `Mp3Decoder` 里拆出来，便于与解码器本身分离借用）。
@@ -121,6 +123,7 @@ impl Mp3Decoder {
             index_skip: 0,
             skip_out: 0,
             pending: None,
+            free_len: 0,
         }
     }
 
@@ -162,6 +165,7 @@ impl Mp3Decoder {
         self.index_skip = 0;
         self.skip_out = 0;
         self.pending = None;
+        self.free_len = 0;
     }
 
     /// 读满 `buf`；EOF 返回 `false`。
@@ -210,7 +214,7 @@ impl Mp3Decoder {
         if !Self::read_full(src.as_mut(), &mut h4)? {
             return Ok(None);
         }
-        let hdr = FrameHeader::parse(h4)?;
+        let hdr = self.resolve_header(FrameHeader::parse(h4)?)?;
         let len = hdr.frame_len;
         if len <= hdr.header_and_crc() || len > MAX_FRAME_BYTES {
             return Err(DecodeError::InvalidData);
@@ -341,7 +345,7 @@ impl Mp3Decoder {
             if seen < 4 || win[0] != 0xFF || win[1] & 0xE0 != 0xE0 {
                 continue;
             }
-            if let Ok(hdr) = FrameHeader::parse(win) {
+            if let Ok(Ok(hdr)) = FrameHeader::parse(win).map(|h| self.resolve_header(h)) {
                 if hdr.frame_len > hdr.header_and_crc() && hdr.frame_len <= MAX_FRAME_BYTES {
                     self.pending = Some(win);
                     return Ok(true);
@@ -360,13 +364,13 @@ impl Mp3Decoder {
     fn decode_attempt(&mut self) -> Result<bool, DecodeError> {
         let mut hdr_bytes = [0u8; 4];
         let hdr = match self.pending.take() {
-            Some(h4) => FrameHeader::parse(h4)?,
+            Some(h4) => self.resolve_header(FrameHeader::parse(h4)?)?,
             None => {
                 let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
                 if !Self::read_full(src.as_mut(), &mut hdr_bytes)? {
                     return Ok(false);
                 }
-                FrameHeader::parse(hdr_bytes)?
+                self.resolve_header(FrameHeader::parse(hdr_bytes)?)?
             }
         };
         let len = hdr.frame_len;
@@ -605,9 +609,21 @@ impl Decoder for Mp3Decoder {
                 h4
             }
         };
-        let hdr = FrameHeader::parse(hdr_bytes).inspect_err(|_e| {
+        let mut hdr = FrameHeader::parse(hdr_bytes).inspect_err(|_e| {
             self.free();
         })?;
+        if hdr.free_format {
+            match self.probe_free_len(frame_start_pos, hdr) {
+                Ok(len) => {
+                    self.free_len = len;
+                    hdr = hdr.with_frame_len(len);
+                }
+                Err(e) => {
+                    self.free();
+                    return Err(e);
+                }
+            }
+        }
         if hdr.frame_len <= 4 || hdr.frame_len > MAX_FRAME_BYTES {
             self.free();
             return Err(DecodeError::InvalidData);
@@ -827,6 +843,82 @@ impl Mp3Decoder {
             .map_err(|_| DecodeError::OutOfMemory)?;
         v.resize(n, 0.0);
         Ok(v)
+    }
+
+    /// free-format 帧长：从帧首往后找下一个同步字，间距即帧长（C-47）。
+    ///
+    /// 三条自洽要求，缺一即拒（与 ADTS 起点规则同一思路，09 C-33/C-34）：
+    /// 1. 下一个同步字的版本/采样率/声道数与首帧一致，且它自己也是 free-format；
+    /// 2. 间距落在 `(侧信息, MAX_FRAME_BYTES]`；
+    /// 3. 若文件里还有第三帧，第三个同步字必须落在 `帧首 + 2×间距`。
+    fn probe_free_len(&mut self, start: u64, first: FrameHeader) -> Result<usize, DecodeError> {
+        let seekable = self.src.as_mut().ok_or(DecodeError::NotOpen)?.is_seekable();
+        if !seekable {
+            // 不可 seek 时无法回退重解，free-format 只能明确拒绝。
+            return Err(DecodeError::Unsupported);
+        }
+        let mut win = [0u8; MAX_FRAME_BYTES];
+        let mut got = 0usize;
+        {
+            let src = self.src.as_mut().ok_or(DecodeError::NotOpen)?;
+            src.seek(SeekFrom::Start(start))
+                .map_err(DecodeError::from_source)?;
+            while got < win.len() {
+                let dst = win.get_mut(got..).ok_or(DecodeError::Internal)?;
+                let n = src.read(dst).map_err(DecodeError::from_source)?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+        }
+        let buf = win.get(..got).ok_or(DecodeError::Internal)?;
+        let same_stream = |h: FrameHeader| {
+            h.version == first.version
+                && h.sample_rate == first.sample_rate
+                && h.channels() == first.channels()
+        };
+        let mut cand: Option<usize> = None;
+        let mut i = 4usize;
+        while let Some(win) = buf.get(i..i + 4) {
+            let Ok(q) = <[u8; 4]>::try_from(win) else {
+                break;
+            };
+            if let Ok(h) = FrameHeader::parse(q) {
+                if same_stream(h) && h.free_format {
+                    cand = Some(i);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let len = cand.ok_or(DecodeError::Unsupported)?;
+        if len <= first.header_and_crc() || len > MAX_FRAME_BYTES {
+            return Err(DecodeError::InvalidData);
+        }
+        // 第三帧校验（文件里还有第三帧时）
+        let third = len.checked_mul(2).ok_or(DecodeError::InvalidData)?;
+        if let Some(win) = buf.get(third..third + 4) {
+            let Ok(q) = <[u8; 4]>::try_from(win) else {
+                return Err(DecodeError::Internal);
+            };
+            match FrameHeader::parse(q) {
+                Ok(h) if same_stream(h) && h.free_format => {}
+                _ => return Err(DecodeError::InvalidData),
+            }
+        }
+        Ok(len)
+    }
+
+    /// 把 free-format 帧头补上已定出的帧长；其它帧头原样返回（C-47）。
+    fn resolve_header(&self, hdr: FrameHeader) -> Result<FrameHeader, DecodeError> {
+        if !hdr.free_format {
+            return Ok(hdr);
+        }
+        if self.free_len == 0 {
+            return Err(DecodeError::Unsupported);
+        }
+        Ok(hdr.with_frame_len(self.free_len))
     }
 
     /// 首帧已读进 `frame_buf` 时解析索引标签（T35）。
