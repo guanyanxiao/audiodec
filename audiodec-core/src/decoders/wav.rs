@@ -1,12 +1,15 @@
 //! WAV 解码（07 第二编）。
 //!
-//! 支持 PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE；明确拒绝 RF64/BW64/RIFX、
-//! A-law/µ-law、ADPCM、MP3-in-WAV（C-14）。
+//! 支持 PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE、A-law/µ-law（G.711，09 C-43）；
+//! 明确拒绝 RF64/BW64/RIFX、ADPCM、MP3-in-WAV（C-14）。
 
 use alloc::boxed::Box;
 
 use crate::bitstream::BlockBuffer;
-use crate::convert::{CastFrom, PcmF32, PcmF64, PcmS16, PcmS24, PcmS32, PcmU8, RawSample};
+use crate::convert::{
+    BigEndian, CastFrom, PcmALaw, PcmF32, PcmF64, PcmMuLaw, PcmS16, PcmS24, PcmS32, PcmU8,
+    RawSample,
+};
 use crate::decoders::{read_exact, skip, Decoder};
 use crate::error::DecodeError;
 use crate::format::{DecoderState, PcmFormat, SampleFormat};
@@ -18,6 +21,10 @@ const BUF_CAP: usize = 32 * 1024;
 const FMT_MAX: usize = 64;
 /// chunk 数量上限（T10：循环必须有迭代上限）。
 const MAX_CHUNKS: u32 = 4096;
+/// `ds64` 块最大可接受字节数：28 字节头 + 8 个 12 字节表项（C-45）。
+const DS64_MAX: usize = 28 + 8 * 12;
+/// `ds64` 长度表的表项数上限（超出即拒，不无限读）。
+const DS64_MAX_ENTRIES: u32 = 8;
 
 /// 容器存储类型。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +35,10 @@ enum Kind {
     S32,
     F32,
     F64,
+    /// G.711 A-law：1 字节压缩码 → 16-bit 线性。
+    ALaw,
+    /// G.711 µ-law：1 字节压缩码 → 16-bit 线性。
+    MuLaw,
 }
 
 /// `fmt ` 块的解析结果（内部形态，不是对外 `PcmFormat`）。
@@ -51,6 +62,8 @@ pub struct WavDecoder {
     block_align: usize,
     data_offset: u64,
     data_len: Option<u64>,
+    /// RIFX：块头与采样一律大端（C-44）。
+    big_endian: bool,
     pos: u64,
     buf: Option<BlockBuffer>,
 }
@@ -72,6 +85,7 @@ impl WavDecoder {
             block_align: 1,
             data_offset: 0,
             data_len: None,
+            big_endian: false,
             pos: 0,
             buf: None,
         }
@@ -85,6 +99,7 @@ impl WavDecoder {
         self.block_align = 1;
         self.data_offset = 0;
         self.data_len = None;
+        self.big_endian = false;
         self.pos = 0;
         self.buf = None;
     }
@@ -94,10 +109,14 @@ impl WavDecoder {
         let mut riff = [0u8; 12];
         read_exact(src, &mut riff)?;
 
+        let mut big_endian = false;
+        let mut rf64 = false;
         match riff.get(0..4) {
             Some(b"RIFF") => {}
-            // RF64/BW64/RIFX 检出即拒绝，不得当成 RIFF 继续（C-14）。
-            Some(b"RF64") | Some(b"BW64") | Some(b"RIFX") => return Err(DecodeError::Unsupported),
+            // RIFX 是同一套 WAVE 结构的大端变体（C-44）。
+            Some(b"RIFX") => big_endian = true,
+            // RF64/BW64 超 4GB：真实长度在 `ds64` 块里（C-45）。
+            Some(b"RF64") | Some(b"BW64") => rf64 = true,
             _ => return Err(DecodeError::Unsupported),
         }
         if riff.get(8..12) != Some(b"WAVE") {
@@ -107,6 +126,8 @@ impl WavDecoder {
         let file_len = src.len_hint();
         let mut parsed_fmt: Option<WavFmt> = None;
         let mut data: Option<(u64, u64)> = None;
+        // RF64：`ds64` 给出的真实 data 字节数（C-45）。
+        let mut ds64_data: Option<u64> = None;
         let mut chunks: u32 = 0;
 
         loop {
@@ -118,12 +139,7 @@ impl WavDecoder {
             let mut head = [0u8; 8];
             read_exact(src, &mut head)?;
             let id = head.get(0..4).ok_or(DecodeError::Internal)?;
-            let size = u32::from_le_bytes([
-                *head.get(4).ok_or(DecodeError::Internal)?,
-                *head.get(5).ok_or(DecodeError::Internal)?,
-                *head.get(6).ok_or(DecodeError::Internal)?,
-                *head.get(7).ok_or(DecodeError::Internal)?,
-            ]);
+            let size = u32_ord(&head, 4, big_endian).ok_or(DecodeError::Internal)?;
             let size64 = u64::from(size);
 
             // T17：size 不得超过实际剩余字节。`data` 块例外（09 C-36）：流式录音
@@ -150,17 +166,46 @@ impl WavDecoder {
                 if padded > size64 {
                     skip(src, 1)?;
                 }
-                parsed_fmt = Some(parse_fmt(slice)?);
+                parsed_fmt = Some(parse_fmt(slice, big_endian)?);
                 if data.is_some() {
                     break;
                 }
                 continue;
             }
 
+            if id == b"ds64" {
+                // RF64 的 64 位长度表：riffSize(8) dataSize(8) sampleCount(8) tableLen(4) + 表项（C-45）。
+                if !rf64 || size64 < 28 {
+                    return Err(DecodeError::InvalidData);
+                }
+                if size64 > DS64_MAX as u64 {
+                    return Err(DecodeError::LimitExceeded);
+                }
+                let mut raw = [0u8; DS64_MAX];
+                let want = size64 as usize;
+                let slice = raw.get_mut(..want).ok_or(DecodeError::Internal)?;
+                read_exact(src, slice)?;
+                let table_len = u32_ord(slice, 24, big_endian).ok_or(DecodeError::InvalidData)?;
+                if table_len > DS64_MAX_ENTRIES {
+                    return Err(DecodeError::LimitExceeded);
+                }
+                ds64_data = Some(u64_ord(slice, 8, big_endian).ok_or(DecodeError::InvalidData)?);
+                if padded > size64 {
+                    skip(src, 1)?;
+                }
+                continue;
+            }
+
             if id == b"data" {
                 // 流式源拿不到可靠长度，长度按"未知"处理（07 2.2 第 6 步）。
+                // RF64 把 `data` 的 32 位长度写成 0xFFFFFFFF，真实值在 `ds64`。
                 let off = src.position();
-                data = Some((off, size64));
+                let len = if rf64 && size == u32::MAX {
+                    ds64_data.unwrap_or(size64)
+                } else {
+                    size64
+                };
+                data = Some((off, len));
                 if parsed_fmt.is_some() {
                     break;
                 }
@@ -190,15 +235,21 @@ impl WavDecoder {
 
         let buffer = BlockBuffer::new(BUF_CAP).map_err(DecodeError::from_source)?;
 
+        // G.711 是"8-bit 存储、16-bit 线性"：对外位深按解码后的口径报 16（C-43）。
+        let companded = matches!(fmt.kind, Kind::ALaw | Kind::MuLaw);
+        let report_bits = if companded { 16 } else { fmt.bits };
+        let report_valid = if companded { 16 } else { fmt.valid_bits };
+
         self.fmt = PcmFormat {
             sample_rate: fmt.sample_rate,
             channels: fmt.channels,
-            bits_per_sample: fmt.bits,
-            valid_bits: fmt.valid_bits,
+            bits_per_sample: report_bits,
+            valid_bits: report_valid,
             sample_format: fmt.sample_format,
             channel_mask: fmt.channel_mask,
         };
         self.kind = fmt.kind;
+        self.big_endian = big_endian;
         self.block_align = usize::from(fmt.block_align);
         self.data_offset = data_offset;
         self.data_len = if src.is_seekable() {
@@ -293,6 +344,29 @@ impl WavDecoder {
     }
 }
 
+/// 按 `kind` × 字节序单态化选择源类型（RIFX 只换字节序，不复制解码逻辑）。
+macro_rules! dispatch_fill {
+    ($s:ident, $buf:expr, $t:ty) => {
+        match ($s.kind, $s.big_endian) {
+            (Kind::U8, false) => $s.fill::<$t, PcmU8>($buf),
+            (Kind::U8, true) => $s.fill::<$t, BigEndian<PcmU8>>($buf),
+            (Kind::S16, false) => $s.fill::<$t, PcmS16>($buf),
+            (Kind::S16, true) => $s.fill::<$t, BigEndian<PcmS16>>($buf),
+            (Kind::S24, false) => $s.fill::<$t, PcmS24>($buf),
+            (Kind::S24, true) => $s.fill::<$t, BigEndian<PcmS24>>($buf),
+            (Kind::S32, false) => $s.fill::<$t, PcmS32>($buf),
+            (Kind::S32, true) => $s.fill::<$t, BigEndian<PcmS32>>($buf),
+            (Kind::F32, false) => $s.fill::<$t, PcmF32>($buf),
+            (Kind::F32, true) => $s.fill::<$t, BigEndian<PcmF32>>($buf),
+            (Kind::F64, false) => $s.fill::<$t, PcmF64>($buf),
+            (Kind::F64, true) => $s.fill::<$t, BigEndian<PcmF64>>($buf),
+            // G.711 是 1 字节码，没有字节序问题（C-43）。
+            (Kind::ALaw, _) => $s.fill::<$t, PcmALaw>($buf),
+            (Kind::MuLaw, _) => $s.fill::<$t, PcmMuLaw>($buf),
+        }
+    };
+}
+
 impl Decoder for WavDecoder {
     fn open(&mut self, source: Box<dyn AudioSource + Send>) -> Result<(), DecodeError> {
         match self.state {
@@ -317,38 +391,17 @@ impl Decoder for WavDecoder {
 
     fn read_i16(&mut self, buffer: &mut [i16]) -> Result<usize, DecodeError> {
         self.ensure_open()?;
-        match self.kind {
-            Kind::U8 => self.fill::<i16, PcmU8>(buffer),
-            Kind::S16 => self.fill::<i16, PcmS16>(buffer),
-            Kind::S24 => self.fill::<i16, PcmS24>(buffer),
-            Kind::S32 => self.fill::<i16, PcmS32>(buffer),
-            Kind::F32 => self.fill::<i16, PcmF32>(buffer),
-            Kind::F64 => self.fill::<i16, PcmF64>(buffer),
-        }
+        dispatch_fill!(self, buffer, i16)
     }
 
     fn read_i32(&mut self, buffer: &mut [i32]) -> Result<usize, DecodeError> {
         self.ensure_open()?;
-        match self.kind {
-            Kind::U8 => self.fill::<i32, PcmU8>(buffer),
-            Kind::S16 => self.fill::<i32, PcmS16>(buffer),
-            Kind::S24 => self.fill::<i32, PcmS24>(buffer),
-            Kind::S32 => self.fill::<i32, PcmS32>(buffer),
-            Kind::F32 => self.fill::<i32, PcmF32>(buffer),
-            Kind::F64 => self.fill::<i32, PcmF64>(buffer),
-        }
+        dispatch_fill!(self, buffer, i32)
     }
 
     fn read_f32(&mut self, buffer: &mut [f32]) -> Result<usize, DecodeError> {
         self.ensure_open()?;
-        match self.kind {
-            Kind::U8 => self.fill::<f32, PcmU8>(buffer),
-            Kind::S16 => self.fill::<f32, PcmS16>(buffer),
-            Kind::S24 => self.fill::<f32, PcmS24>(buffer),
-            Kind::S32 => self.fill::<f32, PcmS32>(buffer),
-            Kind::F32 => self.fill::<f32, PcmF32>(buffer),
-            Kind::F64 => self.fill::<f32, PcmF64>(buffer),
-        }
+        dispatch_fill!(self, buffer, f32)
     }
 
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError> {
@@ -404,21 +457,46 @@ impl Decoder for WavDecoder {
     }
 }
 
-fn u16_at(bytes: &[u8], off: usize) -> Option<u16> {
+fn u16_ord(bytes: &[u8], off: usize, be: bool) -> Option<u16> {
     let end = off.checked_add(2)?;
     let s = bytes.get(off..end)?;
-    Some(u16::from_le_bytes([*s.first()?, *s.get(1)?]))
+    let raw = [*s.first()?, *s.get(1)?];
+    Some(if be {
+        u16::from_be_bytes(raw)
+    } else {
+        u16::from_le_bytes(raw)
+    })
 }
 
-fn u32_at(bytes: &[u8], off: usize) -> Option<u32> {
+fn u32_ord(bytes: &[u8], off: usize, be: bool) -> Option<u32> {
     let end = off.checked_add(4)?;
     let s = bytes.get(off..end)?;
-    Some(u32::from_le_bytes([
+    let raw = [*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?];
+    Some(if be {
+        u32::from_be_bytes(raw)
+    } else {
+        u32::from_le_bytes(raw)
+    })
+}
+
+fn u64_ord(bytes: &[u8], off: usize, be: bool) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    let s = bytes.get(off..end)?;
+    let raw = [
         *s.first()?,
         *s.get(1)?,
         *s.get(2)?,
         *s.get(3)?,
-    ]))
+        *s.get(4)?,
+        *s.get(5)?,
+        *s.get(6)?,
+        *s.get(7)?,
+    ];
+    Some(if be {
+        u64::from_be_bytes(raw)
+    } else {
+        u64::from_le_bytes(raw)
+    })
 }
 
 /// KSDATAFORMAT_SUBTYPE_PCM。
@@ -430,14 +508,14 @@ const GUID_FLOAT: [u8; 16] = [
     0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
-/// 解析 WAVEFORMATEX / WAVEFORMATEXTENSIBLE。
-fn parse_fmt(bytes: &[u8]) -> Result<WavFmt, DecodeError> {
-    let tag = u16_at(bytes, 0).ok_or(DecodeError::InvalidData)?;
-    let channels = u16_at(bytes, 2).ok_or(DecodeError::InvalidData)?;
-    let sample_rate = u32_at(bytes, 4).ok_or(DecodeError::InvalidData)?;
-    let block_align = u16_at(bytes, 12).ok_or(DecodeError::InvalidData)?;
-    let bits = u16_at(bytes, 14).ok_or(DecodeError::InvalidData)?;
-    let cb_size = u16_at(bytes, 16).unwrap_or(0);
+/// 解析 WAVEFORMATEX / WAVEFORMATEXTENSIBLE；`be` 为真按 RIFX 大端读（C-44）。
+fn parse_fmt(bytes: &[u8], be: bool) -> Result<WavFmt, DecodeError> {
+    let tag = u16_ord(bytes, 0, be).ok_or(DecodeError::InvalidData)?;
+    let channels = u16_ord(bytes, 2, be).ok_or(DecodeError::InvalidData)?;
+    let sample_rate = u32_ord(bytes, 4, be).ok_or(DecodeError::InvalidData)?;
+    let block_align = u16_ord(bytes, 12, be).ok_or(DecodeError::InvalidData)?;
+    let bits = u16_ord(bytes, 14, be).ok_or(DecodeError::InvalidData)?;
+    let cb_size = u16_ord(bytes, 16, be).unwrap_or(0);
 
     if !(1..=8).contains(&channels) {
         return Err(DecodeError::Unsupported);
@@ -453,6 +531,8 @@ fn parse_fmt(bytes: &[u8]) -> Result<WavFmt, DecodeError> {
     let mut valid_bits = bits;
     let mut channel_mask = None;
     let sample_format;
+    // G.711 的 8-bit 容器在 `kind` 上与 PCM u8 区分（C-43）。
+    let mut companded = None;
 
     match tag {
         1 => {
@@ -460,6 +540,14 @@ fn parse_fmt(bytes: &[u8]) -> Result<WavFmt, DecodeError> {
             if bits == 64 {
                 return Err(DecodeError::Unsupported);
             }
+            sample_format = SampleFormat::Int;
+        }
+        6 | 7 => {
+            // A-law / µ-law 规范固定 8-bit 容器（G.711 全表对拍见 C-43）。
+            if bits != 8 {
+                return Err(DecodeError::Unsupported);
+            }
+            companded = Some(if tag == 6 { Kind::ALaw } else { Kind::MuLaw });
             sample_format = SampleFormat::Int;
         }
         3 => {
@@ -470,11 +558,15 @@ fn parse_fmt(bytes: &[u8]) -> Result<WavFmt, DecodeError> {
         }
         0xFFFE => {
             // EXTENSIBLE：必须有 cbSize>=22 才能读到有效位深与 GUID（T15）。
+            // RIFX 下的 EXTENSIBLE 无真实样本可对拍，明确拒绝而不是猜字段字节序。
+            if be {
+                return Err(DecodeError::Unsupported);
+            }
             if cb_size < 22 || bytes.len() < 40 {
                 return Err(DecodeError::InvalidData);
             }
-            let vb = u16_at(bytes, 18).ok_or(DecodeError::InvalidData)?;
-            let mask = u32_at(bytes, 20).ok_or(DecodeError::InvalidData)?;
+            let vb = u16_ord(bytes, 18, be).ok_or(DecodeError::InvalidData)?;
+            let mask = u32_ord(bytes, 20, be).ok_or(DecodeError::InvalidData)?;
             let guid = bytes.get(24..40).ok_or(DecodeError::InvalidData)?;
             if vb == 0 || u32::from(vb) > u32::from(bits) {
                 return Err(DecodeError::InvalidData);
@@ -499,12 +591,12 @@ fn parse_fmt(bytes: &[u8]) -> Result<WavFmt, DecodeError> {
                 return Err(DecodeError::Unsupported);
             }
         }
-        // A-law/µ-law/ADPCM/MP3-in-WAV 等一律能力外（C-14）。
+        // ADPCM/MP3-in-WAV 等一律能力外（C-14）。
         _ => return Err(DecodeError::Unsupported),
     }
 
     let kind = match (sample_format, bits) {
-        (SampleFormat::Int, 8) => Kind::U8,
+        (SampleFormat::Int, 8) => companded.unwrap_or(Kind::U8),
         (SampleFormat::Int, 16) => Kind::S16,
         (SampleFormat::Int, 24) => Kind::S24,
         (SampleFormat::Int, 32) => Kind::S32,

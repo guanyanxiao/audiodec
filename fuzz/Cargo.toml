@@ -2,6 +2,10 @@
 #
 # 运行：cargo +nightly fuzz run wav_decode -- -max_total_time=3600
 # 记账：把本次运行秒数追加到 fuzz/fuzz_budget.tsv（04 第八编口径）。
+#      本地 ad-hoc 单跑按规则记 0 秒（只有夜间 job 的完整分片计入预算）。
+# 坑：别把 `fuzz/seeds/<target>` 直接当语料目录传给 `cargo fuzz run`——libFuzzer 会往该目录
+#     写新单元，把被 git 跟踪的种子目录写脏（2026-12-20 实测一次写进 1,648 个文件）。
+#     要让 libFuzzer 从种子起步，先 `cp fuzz/seeds/<target>/* fuzz/corpus/<target>/`。
 #
 # 注意：本机当前只有 stable-x86_64-pc-windows-gnu，libFuzzer 需 nightly
 # （Windows 上还需 MSVC 链接器）；因此该目标由 CI 的 Linux 夜间任务执行，

@@ -45,10 +45,7 @@ fn main() -> Result<(), String> {
     if read_upto(&mut src, frame.get_mut(4..).ok_or("缓冲不足")?)? != rest {
         return Err("首帧被截断".into());
     }
-    let payload = frame
-        .get(header.header_and_crc() + header.side_info_len..)
-        .ok_or("首帧太短")?;
-    let vbr = parse_vbr(payload);
+    let vbr = parse_vbr(&frame, header);
 
     let mut frames = vbr.as_ref().and_then(|t| t.total_frames);
     if frames.is_none() {

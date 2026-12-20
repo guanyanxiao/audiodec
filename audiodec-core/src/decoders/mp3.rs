@@ -21,8 +21,8 @@ mod synth;
 mod tables;
 
 pub use self::frame::{
-    id3v2_len, is_index_frame, parse_vbr, parse_vbri, parse_xing, playable_to_encoded, ChannelMode,
-    FrameHeader, VbrTag, Version, ID3_MAX_TAG, MAX_RESYNC,
+    id3v2_len, is_index_frame, parse_vbr, playable_to_encoded, ChannelMode, FrameHeader, VbrTag,
+    Version, ID3_MAX_TAG, MAX_RESYNC, VBRI_OFFSET,
 };
 
 use self::bits::BitReader;
@@ -831,20 +831,17 @@ impl Mp3Decoder {
 
     /// 首帧已读进 `frame_buf` 时解析索引标签（T35）。
     fn parse_first_frame_vbr(&mut self, hdr: FrameHeader) {
-        let len = hdr.frame_len;
-        let start = hdr.header_and_crc() + hdr.side_info_len;
-        if start >= len {
-            return;
-        }
-        if let Some(p) = self.frame_buf.get(start..len) {
-            if let Some(tag) = parse_vbr(p) {
-                self.total_frames = tag.playable_frames(hdr.samples_per_frame);
-                self.delay_samples = tag.delay;
-                self.padding_samples = tag.padding;
-                // T102：索引帧只带元数据，不含音频，整帧跳过（不受 delay 是否非 0 影响）。
-                if is_index_frame(p) {
-                    self.index_skip = hdr.samples_per_frame as u32;
-                }
+        let frame = match self.frame_buf.get(..hdr.frame_len) {
+            Some(f) => f,
+            None => return,
+        };
+        if let Some(tag) = parse_vbr(frame, hdr) {
+            self.total_frames = tag.playable_frames(hdr.samples_per_frame);
+            self.delay_samples = tag.delay;
+            self.padding_samples = tag.padding;
+            // T102：索引帧（Xing/Info/VBRI）只带元数据，不含音频，整帧跳过（C-46）。
+            if is_index_frame(frame, hdr) {
+                self.index_skip = hdr.samples_per_frame as u32;
             }
         }
     }

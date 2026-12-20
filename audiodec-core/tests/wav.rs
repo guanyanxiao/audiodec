@@ -311,18 +311,19 @@ fn seek_clamps_and_resets_position() {
 fn rejects_out_of_scope_and_corrupt() {
     let data = vec![0u8; 4];
 
-    // RF64 / BW64 / RIFX 明确拒绝（C-14）。
-    for tag in [b"RF64", b"BW64", b"RIFX"] {
+    // RF64 / BW64 自 C-45 起可解；这里没有 fmt，按缺 fmt 判 InvalidData。
+    // （RIFX 的块头是大端，不能拿 LE 构造器造，覆盖在 tests/wav_rifx.rs。）
+    for tag in [b"RF64", b"BW64"] {
         let bytes = build(tag, b"WAVE", &[(b"data", data.clone())]);
-        assert_eq!(open_err(bytes), DecodeError::Unsupported);
+        assert_eq!(open_err(bytes), DecodeError::InvalidData);
     }
 
     // RIFF 但不是 WAVE。
     let bytes = build(b"RIFF", b"AVI ", &[(b"fmt ", fmt_pcm(1, 1, 8000, 16, 2))]);
     assert_eq!(open_err(bytes), DecodeError::InvalidData);
 
-    // A-law。
-    let bytes = wav(fmt_pcm(6, 1, 8000, 8, 1), data.clone());
+    // ADPCM（G.711 自 C-43 起已支持，ADPCM 仍在能力外）。
+    let bytes = wav(fmt_pcm(2, 1, 8000, 4, 2), data.clone());
     assert_eq!(open_err(bytes), DecodeError::Unsupported);
 
     // MP3-in-WAV。

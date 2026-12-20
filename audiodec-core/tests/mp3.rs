@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use audiodec_core::decoders::mp3::{
-    id3v2_len, parse_header, parse_vbr, ChannelMode, FrameHeader, Version,
+    id3v2_len, is_index_frame, parse_header, parse_vbr, ChannelMode, FrameHeader, Version,
 };
 use audiodec_core::{probe, AudioSource, BytesSource, DecodeError, Decoder, Format, Mp3Decoder};
 
@@ -133,7 +133,7 @@ fn xing_with_lame_delay_and_padding() {
         tag[22] = 0x04;
         tag[23] = 0x51;
     });
-    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    let tag = parse_vbr(&frame, h).expect("有索引");
     assert_eq!(tag.total_frames, Some(1234));
     assert!(tag.has_lame);
     // 文件里存的是编码器一侧的值，播放端要补解码器延迟 529（C-41）
@@ -159,7 +159,7 @@ fn lavc_extension_is_recognised() {
         tag[22] = 0x05;
         tag[23] = 0x7C;
     });
-    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    let tag = parse_vbr(&frame, h).expect("有索引");
     assert!(tag.has_lame);
     assert_eq!(tag.delay, 1105);
     assert_eq!(tag.padding, 875);
@@ -174,7 +174,7 @@ fn xing_without_lame_leaves_trim_zero() {
         side[4..8].copy_from_slice(&0x0000_0001u32.to_be_bytes());
         side[8..12].copy_from_slice(&777u32.to_be_bytes());
     });
-    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    let tag = parse_vbr(&frame, h).expect("有索引");
     assert_eq!(tag.total_frames, Some(777));
     assert!(!tag.has_lame);
     assert_eq!(tag.delay, 0);
@@ -189,9 +189,55 @@ fn vbri_is_recognised_at_fixed_offset() {
     // VBRI 固定在帧头后 32 字节
     frame[36..40].copy_from_slice(b"VBRI");
     frame[50..54].copy_from_slice(&5000u32.to_be_bytes());
-    let tag = parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).expect("有索引");
+    let tag = parse_vbr(&frame, h).expect("有索引");
     assert_eq!(tag.total_frames, Some(5000));
     assert!(!tag.has_lame);
+}
+
+/// C-46 反例：单声道 side_info 只有 17 B，按"侧信息之后"找 VBRI 会落到 21 而不是 36。
+#[test]
+fn vbri_found_in_mono_frame_where_side_info_shifts() {
+    let header = [0xFF, 0xFB, 0x90, 0xC0]; // MPEG-1，128 kbps，44.1 kHz，单声道
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    assert_eq!(h.side_info_len, 17);
+    let mut frame = frame_with_ancillary(header, |_| {});
+    frame[36..40].copy_from_slice(b"VBRI");
+    frame[50..54].copy_from_slice(&42u32.to_be_bytes());
+    let tag = parse_vbr(&frame, h).expect("单声道 VBRI 也应认出");
+    assert_eq!(tag.total_frames, Some(42));
+    assert!(is_index_frame(&frame, h));
+}
+
+/// T104：VBRI 的首帧是索引帧，不含音频，必须整帧跳过，否则交付恒比 `total_frames` 多一帧。
+#[test]
+fn vbri_index_frame_is_skipped() {
+    let header = hdr_m1_128_stereo();
+    let h = FrameHeader::parse(header).expect("合法帧头");
+    let mut bytes = vec![0u8; h.frame_len];
+    bytes[..4].copy_from_slice(&header);
+    bytes[36..40].copy_from_slice(b"VBRI");
+    bytes[40..42].copy_from_slice(&1u16.to_be_bytes());
+    bytes[50..54].copy_from_slice(&3u32.to_be_bytes());
+    for _ in 0..3 {
+        let mut f = vec![0u8; h.frame_len];
+        f[..4].copy_from_slice(&header);
+        bytes.extend_from_slice(&f);
+    }
+
+    let mut d = Mp3Decoder::new();
+    d.open(Box::new(BytesSource::new(Arc::from(bytes))))
+        .expect("open");
+    assert_eq!(d.get_total_frames(), Some(3 * 1152));
+    let mut buf = vec![0.0f32; 1152 * 2];
+    let mut got = 0u64;
+    loop {
+        let n = d.read_f32(&mut buf).expect("read");
+        if n == 0 {
+            break;
+        }
+        got += (n / 2) as u64; // read_f32 返回交织样点数，2 声道要除回去
+    }
+    assert_eq!(got, 3 * 1152, "索引帧不得计入交付样点");
 }
 
 #[test]
@@ -199,10 +245,7 @@ fn no_index_means_unknown_total() {
     let header = hdr_m1_128_stereo();
     let h = FrameHeader::parse(header).expect("合法帧头");
     let frame = frame_with_ancillary(header, |_| {});
-    assert!(
-        parse_vbr(&frame[h.header_and_crc() + h.side_info_len..]).is_none(),
-        "无索引应为 None"
-    );
+    assert!(parse_vbr(&frame, h).is_none(), "无索引应为 None");
 }
 
 /// T95：`open()` 的补读段必须把缓冲起点对齐到帧头，否则 Xing 索引静默丢失。

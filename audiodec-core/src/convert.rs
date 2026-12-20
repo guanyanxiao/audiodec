@@ -53,6 +53,78 @@ impl RawSample for PcmU8 {
     }
 }
 
+/// A-law（ITU-T G.711）8-bit 压扩：解码即 16-bit 线性值。
+///
+/// 位域按规范：bit7 符号（1 为正）、bit6-4 段号、bit3-0 段内步进。
+/// 解码表由 `tests/wav.rs` 的 256 码全表对拍（参考 ffmpeg）钉住（09 C-43）。
+#[derive(Clone, Copy)]
+pub struct PcmALaw(pub i16);
+
+impl RawSample for PcmALaw {
+    const BYTES: usize = 1;
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        // 存储前按规范异或 0x55（G.711 A-law 的奇偶位翻转）。
+        let v = *bytes.first()? ^ 0x55;
+        let seg = u32::from((v & 0x70) >> 4);
+        let mut t = i32::from(v & 0x0F) << 4;
+        match seg {
+            0 => t += 8,
+            1 => t += 0x108,
+            _ => {
+                t += 0x108;
+                t <<= seg - 1;
+            }
+        }
+        let mag = t as i16;
+        Some(Self(if v & 0x80 != 0 { mag } else { -mag }))
+    }
+}
+
+/// µ-law（ITU-T G.711）8-bit 压扩：解码即 16-bit 线性值。
+///
+/// 与 A-law 同款的段 + 步进位域，取反存储、按 `0x84` 偏置还原；全表对拍见 09 C-43。
+#[derive(Clone, Copy)]
+pub struct PcmMuLaw(pub i16);
+
+impl RawSample for PcmMuLaw {
+    const BYTES: usize = 1;
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let v = !*bytes.first()?;
+        let seg = u32::from((v & 0x70) >> 4);
+        let t = ((i32::from(v & 0x0F) << 3) + 0x84) << seg;
+        let mag = t as i16;
+        Some(Self(if v & 0x80 != 0 {
+            0x84_i16.wrapping_sub(mag)
+        } else {
+            mag.wrapping_sub(0x84)
+        }))
+    }
+}
+
+/// 大端容器包装（RIFX，09 C-44）：先按大端取 `N` 字节，再走同一套 `parse`。
+///
+/// 只换字节序，不复制解码逻辑；`kind × 字节序` 在编译期单态化，热路径不留分支。
+#[derive(Clone, Copy)]
+pub struct BigEndian<S>(pub S);
+
+impl<S: RawSample> RawSample for BigEndian<S> {
+    const BYTES: usize = S::BYTES;
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let n = S::BYTES;
+        let mut buf = [0u8; 8];
+        let dst = buf.get_mut(..n)?;
+        let mut i = 0;
+        while i < n {
+            *dst.get_mut(i)? = *bytes.get(n - 1 - i)?;
+            i += 1;
+        }
+        S::parse(dst).map(Self)
+    }
+}
+
 /// 16-bit 有符号 PCM。
 #[derive(Clone, Copy)]
 pub struct PcmS16(pub i16);
@@ -167,6 +239,9 @@ macro_rules! cast_to_i16 {
 
 cast_to_i16!(PcmU8, v, (v as i16) << 8);
 cast_to_i16!(PcmS16, v, v);
+// G.711 解码结果就是 16-bit 线性，三条路径与 s16 同口径（C-43）。
+cast_to_i16!(PcmALaw, v, v);
+cast_to_i16!(PcmMuLaw, v, v);
 // s24 → i16 取高 16 位：算术右移后截断低位是规则本身（02 5.1）。
 cast_to_i16!(PcmS24, v, (v >> 8) as i16);
 cast_to_i16!(PcmS32, v, (v >> 16) as i16);
@@ -195,6 +270,8 @@ macro_rules! cast_to_i32 {
 
 cast_to_i32!(PcmU8, v, (v as i32) << 24);
 cast_to_i32!(PcmS16, v, (v as i32) << 16);
+cast_to_i32!(PcmALaw, v, (v as i32) << 16);
+cast_to_i32!(PcmMuLaw, v, (v as i32) << 16);
 cast_to_i32!(PcmS24, v, v << 8);
 cast_to_i32!(PcmS32, v, v);
 cast_to_i32!(PcmF32, v, float_to_i32(v, 2_147_483_648.0));
@@ -214,7 +291,27 @@ macro_rules! cast_to_f32 {
 
 cast_to_f32!(PcmU8, v, f32::from(v) / 128.0);
 cast_to_f32!(PcmS16, v, f32::from(v) / 32_768.0);
+cast_to_f32!(PcmALaw, v, f32::from(v) / 32_768.0);
+cast_to_f32!(PcmMuLaw, v, f32::from(v) / 32_768.0);
 cast_to_f32!(PcmS24, v, v as f32 / 8_388_608.0);
 cast_to_f32!(PcmS32, v, v as f32 / 2_147_483_648.0);
 cast_to_f32!(PcmF32, v, v);
 cast_to_f32!(PcmF64, v, v as f32);
+
+macro_rules! cast_from_be {
+    ($dst:ty) => {
+        impl<S: RawSample> CastFrom<BigEndian<S>> for $dst
+        where
+            $dst: CastFrom<S>,
+        {
+            #[inline]
+            fn cast(src: BigEndian<S>) -> Self {
+                <$dst as CastFrom<S>>::cast(src.0)
+            }
+        }
+    };
+}
+
+cast_from_be!(i16);
+cast_from_be!(i32);
+cast_from_be!(f32);

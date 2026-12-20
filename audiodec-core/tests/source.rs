@@ -101,8 +101,11 @@ fn probe_detects_supported_magic() {
 
 #[test]
 fn probe_rejects_unknown_and_short() {
+    // RF64/BW64 自 C-45 起与 RIFF 同路（长度在 ds64 里），这里只验拒绝形状不对的。
     let mut rf64 = bytes_source(b"RF64\0\0\0\0WAVE".to_vec());
-    assert!(probe(&mut rf64).is_err());
+    assert_eq!(probe(&mut rf64).expect("rf64"), Format::Wav);
+    let mut rf64_bad = bytes_source(b"RF64\0\0\0\0AVI ".to_vec());
+    assert!(probe(&mut rf64_bad).is_err());
 
     let mut avi = bytes_source(b"RIFF\0\0\0\0AVI ".to_vec());
     assert!(probe(&mut avi).is_err());

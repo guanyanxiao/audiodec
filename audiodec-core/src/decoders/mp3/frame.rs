@@ -247,18 +247,31 @@ impl VbrTag {
     }
 }
 
-/// 解析 Xing/Info/VBRI（`payload` = 侧信息区之后的 ancillary 数据）。
+/// VBRI 标签在帧内的固定偏移：4 字节帧头 + 32，与声道模式无关（C-46）。
+/// 注意不能按"侧信息之后"找——那个位置只在 MPEG-1 立体声下等于 36。
+pub const VBRI_OFFSET: usize = 36;
+
+/// 首帧索引标签：Xing/Info 紧跟侧信息，VBRI 固定在帧首 +36（C-46）。
 #[allow(clippy::indexing_slicing)]
-pub fn parse_vbr(payload: &[u8]) -> Option<VbrTag> {
-    if let Some(t) = parse_xing(payload) {
+pub fn parse_vbr(frame: &[u8], hdr: FrameHeader) -> Option<VbrTag> {
+    let start = hdr.header_and_crc() + hdr.side_info_len;
+    if let Some(t) = frame.get(start..).and_then(parse_xing) {
         return Some(t);
     }
-    parse_vbri(payload)
+    parse_vbri(frame.get(VBRI_OFFSET..)?)
 }
 
 /// 首帧是否为 Xing/Info **索引帧**：该帧只带索引、不含音频（T102）。
-pub fn is_index_frame(payload: &[u8]) -> bool {
-    payload.starts_with(b"Xing") || payload.starts_with(b"Info")
+pub fn is_index_frame(frame: &[u8], hdr: FrameHeader) -> bool {
+    let start = hdr.header_and_crc() + hdr.side_info_len;
+    if frame
+        .get(start..)
+        .is_some_and(|p| p.starts_with(b"Xing") || p.starts_with(b"Info"))
+    {
+        return true;
+    }
+    // VBRI 帧同样不含音频：ffmpeg 对 VBRI 文件直接跳过首帧（32 位实测 40 帧对 41 帧）。
+    frame.get(VBRI_OFFSET..VBRI_OFFSET + 4) == Some(b"VBRI")
 }
 
 /// Xing / Info 标签。
@@ -267,7 +280,7 @@ pub fn parse_xing(p: &[u8]) -> Option<VbrTag> {
     if p.len() < 8 {
         return None;
     }
-    if !is_index_frame(p) {
+    if !p.starts_with(b"Xing") && !p.starts_with(b"Info") {
         return None;
     }
     let flags = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);

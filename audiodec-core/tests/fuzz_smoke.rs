@@ -46,6 +46,105 @@ fn base_wav() -> Vec<u8> {
     file
 }
 
+/// RIFX：大端 16-bit 立体声 4 帧（09 C-44）。
+fn base_rifx() -> Vec<u8> {
+    let pcm: [i16; 8] = [1, -1, 2, -2, 3, -3, 4, -4];
+    let data: Vec<u8> = pcm.iter().flat_map(|s| s.to_be_bytes()).collect();
+    let be16 = |v: u16| v.to_be_bytes();
+    let be32 = |v: u32| v.to_be_bytes();
+    let mut fmt: Vec<u8> = Vec::new();
+    fmt.extend_from_slice(&be16(1));
+    fmt.extend_from_slice(&be16(2));
+    fmt.extend_from_slice(&be32(44100));
+    fmt.extend_from_slice(&be32(176_400));
+    fmt.extend_from_slice(&be16(4));
+    fmt.extend_from_slice(&be16(16));
+
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"WAVE");
+    for (id, payload) in [(b"fmt ", fmt), (b"data", data)] {
+        body.extend_from_slice(id);
+        body.extend_from_slice(&be32(payload.len() as u32));
+        body.extend_from_slice(&payload);
+        if payload.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
+    let mut file: Vec<u8> = Vec::new();
+    file.extend_from_slice(b"RIFX");
+    file.extend_from_slice(&be32(body.len() as u32));
+    file.extend_from_slice(&body);
+    file
+}
+
+/// RF64：`ds64` + `data` 长度字段写 0xFFFFFFFF（09 C-45）。
+fn base_rf64() -> Vec<u8> {
+    let pcm: [i16; 8] = [1, -1, 2, -2, 3, -3, 4, -4];
+    let data: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut ds64: Vec<u8> = Vec::new();
+    ds64.extend_from_slice(&0u64.to_le_bytes()); // riffSize
+    ds64.extend_from_slice(&(data.len() as u64).to_le_bytes()); // dataSize
+    ds64.extend_from_slice(&4u64.to_le_bytes()); // sampleCount
+    ds64.extend_from_slice(&0u32.to_le_bytes()); // tableLen
+
+    let mut fmt: Vec<u8> = Vec::new();
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&2u16.to_le_bytes());
+    fmt.extend_from_slice(&44100u32.to_le_bytes());
+    fmt.extend_from_slice(&176_400u32.to_le_bytes());
+    fmt.extend_from_slice(&4u16.to_le_bytes());
+    fmt.extend_from_slice(&16u16.to_le_bytes());
+
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"WAVE");
+    for (id, payload, size) in [
+        (b"ds64", ds64, None),
+        (b"fmt ", fmt, None),
+        (b"data", data, Some(u32::MAX)),
+    ] {
+        body.extend_from_slice(id);
+        let n = size.unwrap_or(payload.len() as u32);
+        body.extend_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&payload);
+        if payload.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
+    let mut file: Vec<u8> = Vec::new();
+    file.extend_from_slice(b"RF64");
+    file.extend_from_slice(&u32::MAX.to_le_bytes());
+    file.extend_from_slice(&body);
+    file
+}
+
+/// G.711 A-law：256 个码值顺序摆放（09 C-43）。
+fn base_alaw() -> Vec<u8> {
+    let data: Vec<u8> = (0..=255u8).collect();
+    let mut fmt: Vec<u8> = Vec::new();
+    fmt.extend_from_slice(&6u16.to_le_bytes());
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&8000u32.to_le_bytes());
+    fmt.extend_from_slice(&8000u32.to_le_bytes());
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&8u16.to_le_bytes());
+
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"WAVE");
+    for (id, payload) in [(b"fmt ", fmt), (b"data", data)] {
+        body.extend_from_slice(id);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(&payload);
+        if payload.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
+    let mut file: Vec<u8> = Vec::new();
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    file.extend_from_slice(&body);
+    file
+}
+
 /// 只允许"明确的拒绝"，绝不允许 INTERNAL（04 第六编）。
 fn assert_classified(err: DecodeError, ctx: &str) {
     assert_ne!(
@@ -55,13 +154,12 @@ fn assert_classified(err: DecodeError, ctx: &str) {
     );
 }
 
-#[test]
-fn mutated_wav_never_panics() {
-    let base = base_wav();
-    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+/// 对一条基线做确定性变异；`tag` 只用于失败信息（便于复现是哪条基线）。
+fn mutate(base: &[u8], rounds: u32, seed: u64, tag: &str) {
+    let mut rng: u64 = seed;
 
-    for round in 0..20_000u32 {
-        let mut data = base.clone();
+    for round in 0..rounds {
+        let mut data = base.to_vec();
         let edits = 1 + (next(&mut rng) % 4) as usize;
         for _ in 0..edits {
             let pick = next(&mut rng) % 4;
@@ -99,7 +197,7 @@ fn mutated_wav_never_panics() {
 
         let mut probe_src = BytesSource::new(Arc::from(data.clone()));
         if let Err(err) = probe(&mut probe_src) {
-            assert_classified(err, &format!("round {round} probe"));
+            assert_classified(err, &format!("{tag} round {round} probe"));
             continue;
         }
 
@@ -114,7 +212,7 @@ fn mutated_wav_never_panics() {
                         Ok(0) => break,
                         Ok(_) => {}
                         Err(err) => {
-                            assert_classified(err, &format!("round {round} read_i16"));
+                            assert_classified(err, &format!("{tag} round {round} read_i16"));
                             break;
                         }
                     }
@@ -126,9 +224,22 @@ fn mutated_wav_never_panics() {
                 let _ = dec.close();
                 assert_eq!(dec.close(), Ok(()), "close 必须幂等");
             }
-            Err(err) => assert_classified(err, &format!("round {round} open")),
+            Err(err) => assert_classified(err, &format!("{tag} round {round} open")),
         }
     }
+}
+
+#[test]
+fn mutated_wav_never_panics() {
+    mutate(&base_wav(), 20_000, 0x1234_5678_9ABC_DEF0, "wav");
+}
+
+/// 新增容器（RIFX / RF64 / G.711）各自的变异回归，种子独立、失败可复现。
+#[test]
+fn mutated_new_containers_never_panics() {
+    mutate(&base_rifx(), 8_000, 0x0F1E_2D3C_4B5A_6978, "rifx");
+    mutate(&base_rf64(), 8_000, 0x1122_3344_5566_7788, "rf64");
+    mutate(&base_alaw(), 8_000, 0x99AA_BBCC_DDEE_FF00, "alaw");
 }
 
 #[test]

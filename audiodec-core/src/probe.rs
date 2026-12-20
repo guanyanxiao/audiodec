@@ -51,7 +51,7 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
     }
     let magic = head.get(0..4).ok_or(DecodeError::Internal)?;
     match magic {
-        b"RIFF" => {
+        b"RIFF" | b"RIFX" => {
             if head.get(8..12) == Some(b"WAVE") {
                 Ok(Format::Wav)
             } else {
@@ -59,8 +59,14 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
                 Err(DecodeError::Unsupported)
             }
         }
-        // C-14：64 位容器明确拒绝，不得当成 RIFF 继续。
-        b"RF64" | b"BW64" | b"RIFX" => Err(DecodeError::Unsupported),
+        // RF64/BW64 与 RIFF 同构，只是长度在 `ds64` 里（C-45）。
+        b"RF64" | b"BW64" => {
+            if head.get(8..12) == Some(b"WAVE") {
+                Ok(Format::Wav)
+            } else {
+                Err(DecodeError::Unsupported)
+            }
+        }
         b"fLaC" => Ok(Format::Flac),
         _ => {
             let head = head.get(..n).ok_or(DecodeError::Internal)?;
