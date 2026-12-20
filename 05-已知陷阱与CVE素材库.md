@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.38
+**版本**：v1.39
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.39 | 2026-12-20 | 第十编（新增 T114） | T114：`fuzz/` 脱离 workspace，`--all-targets` 不覆盖它，本地绿≠CI 绿；判据为"引入枚举/错误变体那一笔必须同时改完所有 `match` 站点（含 fuzz crate）"，检测手段为 `cargo check --manifest-path fuzz/Cargo.toml --offline --bins`（约 7 s）+ 两个 `-runs=500` 短跑（decode_probe 2,933 次/21 s、aac_decode 577 次/19 s） | CI `50635051971`/`50635453782`/`50635481375` 三轮 fuzz-only 红灯；`d27bc19` 修复后 `50636540105` 全绿 |
 | v1.38 | 2026-12-20 | 第十编（新增 T110–T113）；头部版本号由 v1.32 校正为 v1.38 | T110：非音频轨（`odsm`/`mp4s`）的 `stsd` 会让整条 `moov` 失败，且因此让"多 chunk"从未被真实产物验证；T111：探测窗口被包成可 seek 源 → 容器走查追出窗口；T112：`mdhd.timescale` ≠ ASC 采样率时帧数必错，两倍即隐式 SBR；T113：新增 `DecodeError` 变体必须同步 fuzz 分类白名单，否则合法拒绝被当崩溃 | 09 C-50/C-51 实现（`e49f976` 修 T110/T111）；fuzz crash `crash-88f41a67…` 重放与 120 s 零崩溃 |
 | v1.37 | 2026-12-20 | 第十编（新增 T109） | T109：HE-AAC 的 SBR 藏在 `fill_element` 里，按 LC 解不报错但只出半带宽（本库 442,368 帧@22,050 Hz vs ffmpeg 884,736 帧@44,100 Hz，SNR −2.17 dB）；判据=命中 `EXT_SBR_DATA`/`EXT_SBR_DATA_CRC` 即拒 | 09 C-51 签字；真实产物 `ct_nero-heaac.mp4` 实测 |
 | v1.36 | 2026-12-20 | 第十编（新增 T108） | T108：free-format 帧长可短于帧头，`decode_attempt` 守卫写死 4 导致 `payload_start > len` 落到 Internal；改为按 `header_and_crc()` 判，并修 `mp3scan` 同类越界 | CI fuzz run 50618497406 crash 样本重放；`tests/mp3.rs::free_format_short_frame_len_is_invalid_data` |
@@ -965,3 +966,17 @@
 - 成因：`decode_probe.rs`/`aac_decode.rs` 的 `classified()` 是**枚举白名单**，新变体不在名单里就被当成"未分类错误"panic。fuzz 目标是硬失败语义，这条 panic 与真实崩溃不可区分。
 - 处置：两个 target 的 `classified()` 同步加 `HeAacUnsupported`；重放该样本通过，随后 120 s / 26,509 次运行零崩溃。
 - 必守：`DecodeError` 加变体是一次**全局动作**——`as_str`、FFI `map_decode`、fuzz `classified`、`examples` 的分派、`bench` 的 `match Format` 都要一起看；漏掉任何一处都会在 CI 或 fuzz 里以"假崩溃"的形式出现。
+
+### T114 引入枚举/错误变体那一笔必须同时改完所有 match 站点（含脱离 workspace 的 fuzz crate） `[V]`
+
+- 现象：C-50 第 3 步（`e49f976`）给 `Format` 末尾加 `Mp4`/`Alac`、给 `DecodeError` 加 `HeAacUnsupported`，本地 `fmt`/`clippy --workspace --all-targets`/`test`/`doc` 全绿，CI 三轮连红：
+  - `fuzz smoke (decode_probe)`：`error[E0004]: non-exhaustive patterns: Format::Mp4 and Format::Alac not covered`；
+  - `fuzz smoke (aac_decode)`：`panicked at fuzz_targets/aac_decode.rs:69: decode_block 返回未分类错误: HeAacUnsupported`。
+- 成因：`fuzz/` 是**独立 crate**（`Cargo.toml` 注释：cargo-fuzz 目标必须脱离 workspace，依赖 libfuzzer-sys 的 nightly 工具链），`members` 只有 core/io/ffi/cli/xtask。因此 `cargo clippy --workspace --all-targets` **根本不编译 fuzz 目标**——本地绿与 CI 绿之间有一个结构性缺口。
+- 判据（事前约束，硬）：**引入枚举变体或错误变体的那一笔，必须同时改完所有 `match` 站点，包括脱离 workspace 的 fuzz crate**；不得把 fuzz 分支的补齐留到"门禁那一笔"。CI 已挂四个 fuzz smoke（3 分钟档），但那是在推送后才发现，返工代价是三轮红灯。
+- 检测手段（未做到时）：
+  1. `cargo check --manifest-path fuzz/Cargo.toml --offline --bins`——编译期，挡 `match` 不穷尽与签名漂移（离线，约 7 s）；
+  2. `cargo fuzz run decode_probe -- -runs=500` 与 `cargo fuzz run aac_decode -- -runs=500`——运行期，挡"合法拒绝被当崩溃"（实测 decode_probe 21 s 执行 / 约 28 s 墙钟、2,933 次；aac_decode 19 s / 约 26 s、577 次；`-runs` 是最小值，种子语料会先各跑一遍）；
+  3. 离线用短跑须先 `export CARGO_NET_OFFLINE=true`（`--offline` 不能直接传给 `cargo fuzz run`）。
+- 必守：新增 `DecodeError`/`Format` 变体时按 05 T113 的"全局动作"清单走（`as_str`、FFI `map_decode`、examples、benches、fuzz 两个 target 的 `classified()` 与 `match`），并**同一笔完成**；07 6.3 自查清单已列上述两条命令。
+- 证据：CI `50635051971`（第 3 步）、`50635453782`（第 4 步）、`50635481375`（第 5 步）三轮 `failure`，均只红在 fuzz smoke；修复随第 6 步 `d27bc19` 进仓后，`50636540105` 14 个 job 全绿。红灯留史、未 amend。

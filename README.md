@@ -54,6 +54,20 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
+推送前的本地门禁（`--all-targets` **不覆盖** `fuzz/`，它是独立 crate，见 05 T114）：
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --offline --all-targets -- -D warnings
+cargo test --workspace --offline
+cargo doc -p audiodec-core --offline --no-deps
+# 编译期覆盖 fuzz crate（约 7 s）：挡 match 不穷尽 / 签名漂移
+cargo check --manifest-path fuzz/Cargo.toml --offline --bins
+# 运行期短跑：挡「合法拒绝被当崩溃」（离线需先 export CARGO_NET_OFFLINE=true）
+cargo fuzz run decode_probe -- -runs=500
+cargo fuzz run aac_decode -- -runs=500
+```
+
 ## 法律声明
 
 - 本库对 MP3、AAC 的支持**仅用于互操作与研究目的，不附带任何专利授权**。使用者需自行评估所在司法辖区的专利许可义务。
