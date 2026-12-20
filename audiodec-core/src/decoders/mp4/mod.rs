@@ -4,10 +4,11 @@
 //! - [`boxes`]：盒游标与定长解码，不碰 `mdat`；
 //! - `track`：`moov` 语义、`stsd`/`esds`/`alac` 配置、样本表与校验；
 //! - 本文件：[`Mp4AacSource`] 把样本拼成一条 **ADTS 字节流**交给 [`AacDecoder`]（解码零复制：
-//!   payload 直接从底层源读进调用方缓冲，只在样本前插 7 字节头），以及
-//!   [`Mp4AacDecoder`] 按 `elst.media_time` 丢掉输出头部（priming）。
+//!   payload 直接从底层源读进调用方缓冲，只在样本前插 7 字节头）、
+//!   [`Mp4AacDecoder`] 按 `elst.media_time` 丢掉输出头部（priming），以及
+//!   [`Mp4FrameReader`] 按样本表逐帧取原始字节（ALAC 用，见 `decoders/alac`）。
 //!
-//! 不做：fragmented MP4、多音轨混流、`mdat` 内非样本数据、ALAC（见 `decoders/alac`）。
+//! 不做：fragmented MP4、多音轨混流、`mdat` 内非样本数据。
 
 pub mod boxes;
 mod track;
@@ -21,11 +22,50 @@ use crate::decoders::Decoder;
 use crate::error::{DecodeError, SourceError};
 use crate::format::{DecoderState, PcmFormat};
 use crate::source::{AudioSource, SeekFrom};
+use alloc::vec::Vec;
 
 /// ADTS 头长度（无 CRC）。
 const ADTS_HEADER: usize = 7;
+/// 单帧字节上限（挡畸形 `stsz`）。
+const MAX_FRAME_BYTES: u32 = 1 << 20;
 /// ADTS 13 位帧长上限。
 const ADTS_MAX_FRAME: u64 = (1 << 13) - 1;
+
+/// 把底层源定位到 `target`（前进用读丢弃，后退只有可 seek 的源才允许）。
+///
+/// `phys` 是调用方维护的"底层源当前绝对偏移"，成功后更新为目标值。
+pub fn ensure_phys(
+    src: &mut dyn AudioSource,
+    phys: &mut u64,
+    target: u64,
+) -> Result<(), SourceError> {
+    if *phys == target {
+        return Ok(());
+    }
+    if src.is_seekable() {
+        let got = src.seek(SeekFrom::Start(target))?;
+        if got != target {
+            return Err(SourceError::InvalidPos);
+        }
+    } else if target > *phys {
+        let mut left = target - *phys;
+        let mut tmp = [0u8; 4096];
+        while left > 0 {
+            let want = usize::try_from(left.min(4096)).map_err(|_| SourceError::InvalidPos)?;
+            let dst = tmp.get_mut(..want).ok_or(SourceError::InvalidPos)?;
+            let n = src.read(dst)?;
+            if n == 0 {
+                return Err(SourceError::Malformed);
+            }
+            left -= n as u64;
+        }
+    } else {
+        // 不可 seek 的源不能回退（02 3.3）。
+        return Err(SourceError::Unsupported);
+    }
+    *phys = target;
+    Ok(())
+}
 
 /// MP4 AAC 数据源：对外表现为一条 ADTS 字节流。
 ///
@@ -124,32 +164,7 @@ impl Mp4AacSource {
 
     /// 把底层源定位到 `target`（前进用读丢弃，后退只有可 seek 的源才允许）。
     fn ensure_phys(&mut self, target: u64) -> Result<(), SourceError> {
-        if self.phys == target {
-            return Ok(());
-        }
-        if self.src.is_seekable() {
-            let got = self.src.seek(SeekFrom::Start(target))?;
-            if got != target {
-                return Err(SourceError::InvalidPos);
-            }
-        } else if target > self.phys {
-            let mut left = target - self.phys;
-            let mut tmp = [0u8; 4096];
-            while left > 0 {
-                let want = usize::try_from(left.min(4096)).map_err(|_| SourceError::InvalidPos)?;
-                let dst = tmp.get_mut(..want).ok_or(SourceError::InvalidPos)?;
-                let n = self.src.read(dst)?;
-                if n == 0 {
-                    return Err(SourceError::Malformed);
-                }
-                left -= n as u64;
-            }
-        } else {
-            // 不可 seek 的源不能回退（02 3.3）。
-            return Err(SourceError::Unsupported);
-        }
-        self.phys = target;
-        Ok(())
+        ensure_phys(&mut *self.src, &mut self.phys, target)
     }
 }
 
@@ -264,6 +279,89 @@ impl AudioSource for Mp4AacSource {
             self.phys = saved.3;
         }
         out
+    }
+}
+
+/// 单帧读取器：按样本表把 MP4 里的编解码帧逐块取出（供 ALAC 等自带帧长的解码器用）。
+pub struct Mp4FrameReader {
+    src: Box<dyn AudioSource + Send>,
+    track: Mp4AudioTrack,
+    /// 下一个待读样本下标。
+    sample: u32,
+    /// 底层源当前绝对偏移。
+    phys: u64,
+    buf: Vec<u8>,
+}
+
+impl Mp4FrameReader {
+    /// 解析容器并定位到首样本。
+    pub fn open(mut src: Box<dyn AudioSource + Send>) -> Result<Self, DecodeError> {
+        let track = parse(&mut *src)?;
+        if src.is_seekable() {
+            src.seek(SeekFrom::Start(0))
+                .map_err(DecodeError::from_source)?;
+        }
+        Ok(Self {
+            src,
+            track,
+            sample: 0,
+            phys: 0,
+            buf: Vec::new(),
+        })
+    }
+
+    /// 音轨编解码配置。
+    pub fn codec(&self) -> Mp4Codec {
+        self.track.codec()
+    }
+
+    /// 样点数。
+    pub fn sample_count(&self) -> u32 {
+        self.track.sample_count()
+    }
+
+    /// 输出总帧数（已扣 priming）。
+    pub fn total_frames(&self) -> u64 {
+        self.track.total_frames()
+    }
+
+    /// 头部需丢弃的帧数（`elst.media_time`）。
+    pub fn priming_frames(&self) -> u64 {
+        self.track.priming_frames()
+    }
+
+    /// 定位到第 `sample` 个样本（解码器据此重排帧号）。
+    pub fn seek_sample(&mut self, sample: u32) -> Result<(), DecodeError> {
+        let loc = self
+            .track
+            .sample_loc(sample)
+            .ok_or(DecodeError::InvalidData)?;
+        ensure_phys(&mut *self.src, &mut self.phys, loc.phys).map_err(DecodeError::from_source)?;
+        self.sample = sample;
+        Ok(())
+    }
+
+    /// 取下一帧原始字节；到末尾返回 `None`。
+    pub fn next_frame(&mut self) -> Result<Option<&[u8]>, DecodeError> {
+        if self.sample >= self.track.sample_count() {
+            return Ok(None);
+        }
+        let loc = self
+            .track
+            .sample_loc(self.sample)
+            .ok_or(DecodeError::InvalidData)?;
+        let size = loc.size as usize;
+        if size == 0 || loc.size > MAX_FRAME_BYTES {
+            return Err(DecodeError::InvalidData);
+        }
+        let Self { src, phys, buf, .. } = self;
+        ensure_phys(&mut **src, phys, loc.phys).map_err(DecodeError::from_source)?;
+        buf.clear();
+        buf.resize(size, 0);
+        crate::decoders::read_exact(&mut **src, buf)?;
+        *phys = phys.saturating_add(size as u64);
+        self.sample += 1;
+        Ok(Some(&self.buf))
     }
 }
 

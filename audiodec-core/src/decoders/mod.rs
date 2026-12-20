@@ -1,6 +1,7 @@
 //! L4 解码适配层：`Decoder` trait（02 4.2）+ L3 各格式实现（彼此不可 import）。
 
 pub mod aac;
+pub mod alac;
 pub mod flac;
 pub mod mp3;
 pub mod mp4;

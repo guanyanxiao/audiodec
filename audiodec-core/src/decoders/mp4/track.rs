@@ -43,11 +43,11 @@ pub struct AlacConfig {
     pub frame_length: u32,
     /// 位深（本轮只接 16/24）。
     pub bit_depth: u8,
-    /// rice 参数上限。
+    /// rice 历史乘数（规范字段名 `pb`，常见值 40）。
     pub pb: u8,
-    /// rice 历史乘数。
+    /// rice 历史初值（规范字段名 `mb`，常见值 10）。
     pub mb: u8,
-    /// rice 初始历史。
+    /// rice 参数上限（规范字段名 `kb`，常见值 14；为 0 时压缩帧不可解）。
     pub kb: u8,
     /// 声道数（本轮只接 1/2）。
     pub channels: u8,
