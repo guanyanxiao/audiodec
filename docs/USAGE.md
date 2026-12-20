@@ -1,4 +1,4 @@
-# audiodec v1.1.3 使用说明
+# audiodec v1.2.0 使用说明
 
 **一句话：这是一个解码引擎（库），不是播放器。** 它把音频文件解成 PCM，声音要由你自己的程序送去声卡或编码。
 形态和 `libmpg123`、FAAD2、libFLAC 同类：一个动态库 + 一个头文件，Windows 上就是 `.dll` + `.h`。
@@ -23,6 +23,8 @@
 ---
 
 ## 一、下载哪个包
+
+> **1.2.0 尚未出 zip 包**：下表的包名与校验命令仍是 `v1.1.3` 的既有产物，源码 tag 与包名在下次出包时统一升到 1.2.0。
 
 | 文件 | 给谁用 | 内容 |
 | --- | --- | --- |
@@ -185,7 +187,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 ## 七、版本口径
 
-本包与 tag `v1.1.3` 的源码一一对应。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
+本包与 tag `v1.1.3` 的源码一一对应（1.2.0 已发源码 tag、未出 zip 包，故包名仍为 1.1.3）。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
 包名、包内说明、程序集版本都从它派生，不在别处另写一份。
 
 工程侧的验收记录（G1–G7 证据、fuzz 账、裁定书）在仓库里：`release-notes/v1.0.0.md`、`09-规范冲突裁定书.md`、`05-已知陷阱与CVE素材库.md`。
