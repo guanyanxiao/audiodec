@@ -502,16 +502,43 @@ fn open_mp3_memory_and_read() {
 }
 
 #[test]
-fn mp4_he_aac_open_rejects_with_distinct_reason() {
-    // 09 C-51：HE-AAC 必须拒收，且 reason 与一般 format_not_implemented 区分。
+fn mp4_he_aac_sbr_opens_and_decodes() {
+    // 09 C-51 v4：SBR 实现后 he.mp4 正常打开，标称 44,100 Hz / 2ch / f32。
     let bytes: &[u8] = include_bytes!("../../audiodec-core/tests/data/mp4/he.mp4");
     let ctx = audio_decoder_new();
     assert_eq!(
         audio_decoder_open_memory(ctx, bytes.as_ptr(), bytes.len()),
-        UNSUPPORTED
+        OK,
+        "{}",
+        last_error(ctx)
     );
-    let msg = last_error(ctx);
-    assert!(msg.contains("he_aac_unsupported"), "{msg}");
-    assert!(!msg.contains("format_not_implemented"), "{msg}");
+    let (mut rate, mut ch, mut bits, mut valid, mut sf, mut mask) =
+        (0u32, 0u8, 0u8, 0u8, 0u8, 0u32);
+    assert_eq!(
+        audio_decoder_get_pcm_format(
+            ctx, &mut rate, &mut ch, &mut bits, &mut valid, &mut sf, &mut mask
+        ),
+        OK
+    );
+    assert_eq!((rate, ch, bits, valid, sf), (44_100, 2, 32, 32, 1));
+    let mut total = 0u64;
+    let mut known = 0i32;
+    assert_eq!(
+        audio_decoder_get_total_frames(ctx, &mut total, &mut known),
+        OK
+    );
+    assert_eq!((known, total), (1, 879_866));
+    let mut buf = vec![0.0f32; 8192];
+    let mut written = 0usize;
+    assert_eq!(
+        audio_decoder_read_f32(ctx, buf.as_mut_ptr(), buf.len(), &mut written),
+        OK,
+        "{}",
+        last_error(ctx)
+    );
+    assert_eq!(written, 8192);
+    assert!(buf.iter().all(|v| v.is_finite()), "输出不得含 NaN/Inf");
+    assert!(buf[4096..].iter().any(|s| s.abs() > 1e-3), "第二帧不得静音");
+    assert_eq!(audio_decoder_close(ctx), OK);
     audio_decoder_free(ctx);
 }

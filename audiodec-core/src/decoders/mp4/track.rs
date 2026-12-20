@@ -249,12 +249,6 @@ impl Mp4AudioTrack {
     /// 由原始表构造并校验（`stsz`/`stts`/`stsc` 三方对不上即 `InvalidData`）。
     fn build(raw: RawTrack) -> Result<Self, DecodeError> {
         let codec = raw.codec.ok_or(DecodeError::Unsupported)?;
-        if let Mp4Codec::AacLc(cfg) = codec {
-            if cfg.sbr_signaled {
-                // 配置层（ASC syncExt）已见 SBR 信令：open 期直接拒（09 C-51 v4 §四 #4/#5）。
-                return Err(DecodeError::HeAacUnsupported);
-            }
-        }
         let sample_count = raw.sample_count;
         if sample_count == 0 || raw.sizes.len() != usize::try_from(sample_count).unwrap_or(0) {
             return Err(DecodeError::InvalidData);
@@ -335,7 +329,16 @@ impl Mp4AudioTrack {
         chunk_virt.push(virt);
 
         let (sample_rate, channels) = match codec {
-            Mp4Codec::AacLc(cfg) => (cfg.sample_rate, cfg.channels),
+            // SBR 信令（syncExt sbrPresent=1）下输出采样率为核心 2×（09 C-51 v4）；
+            // 解码仍按 ASC 核心采样率/采样索引喂 ADTS（音频内部走 SBR 上采样）。
+            Mp4Codec::AacLc(cfg) => (
+                if cfg.sbr_signaled {
+                    cfg.sample_rate.saturating_mul(2)
+                } else {
+                    cfg.sample_rate
+                },
+                cfg.channels,
+            ),
             Mp4Codec::Alac(cfg) => (cfg.sample_rate, cfg.channels),
         };
         if raw.timescale == 0 {

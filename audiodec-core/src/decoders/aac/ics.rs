@@ -223,6 +223,17 @@ pub struct Channel {
     pub spec: [f32; super::spec::SPECTRUM_LEN],
 }
 
+/// `FIL` 里检出的 SBR 扩展负载位置（`extension_payload_type` 0x0D/0x0E 之后）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbrExt {
+    /// 负载在原始 payload 里的起始位偏移（绝对位号）。
+    pub bit: usize,
+    /// 负载位数（`count * 8 - 4`）。
+    pub bits: usize,
+    /// 0x0E（`EXT_SBR_DATA_CRC`）为真，负载头部有 10 位 CRC。
+    pub crc: bool,
+}
+
 /// `raw_data_block` 开头第一个元素在 `section_data()` 之后能取到的字段。
 pub struct ElementHead {
     /// 元素类型。
@@ -255,6 +266,8 @@ pub struct ElementHead {
     pub byte_align: bool,
     /// FIL / DSE 跳过的字节数（其余元素为 0）。
     pub fill_bytes: u32,
+    /// FIL 里检出的 SBR 扩展（0x0D/0x0E）；其余元素为 `None`。
+    pub sbr: Option<SbrExt>,
 }
 
 /// 跳过 `bits` 位（按字节读，避免为"跳过"再开一条位路径）。
@@ -382,6 +395,7 @@ pub fn parse_element(
         second: None,
         byte_align: false,
         fill_bytes: 0,
+        sbr: None,
     };
     match id {
         ElementId::Sce | ElementId::Lfe => {
@@ -499,14 +513,19 @@ pub fn parse_element(
                     .ok_or(DecodeError::InvalidData)?;
             }
             head.fill_bytes = count as u32;
-            // 首个 4 位是 `extension_payload_type`：0x0D/0x0E 即 SBR 扩展数据，
-            // 本库不解 SBR，必须显式拒（09 C-51、05 T109：静默降半带宽比不支持更危险）。
+            // 首个 4 位是 `extension_payload_type`：0x0D/0x0E 即 SBR 扩展数据（09 C-51）；
+            // 这里只记录负载位偏移/长度/CRC 标志，由帧解码器交给 SBR 解码或 PS 拒收。
             if count > 0 {
                 let ext = br.read(4)?;
+                let bits = count * 8 - 4;
                 if ext == 0x0D || ext == 0x0E {
-                    return Err(DecodeError::HeAacUnsupported);
+                    head.sbr = Some(SbrExt {
+                        bit: br.bits_read(),
+                        bits,
+                        crc: ext == 0x0E,
+                    });
                 }
-                skip_bits(br, count * 8 - 4)?;
+                skip_bits(br, bits)?;
             }
         }
         ElementId::End => {}

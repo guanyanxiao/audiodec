@@ -15,9 +15,23 @@ impl<'a> BitReader<'a> {
         Self { buf, bit: 0 }
     }
 
+    /// 从指定比特偏移开始读（调用方保证 `bit <= buf.len() * 8`）。
+    pub const fn at(buf: &'a [u8], bit: usize) -> Self {
+        Self { buf, bit }
+    }
+
+    /// 跳过 `n` 位；越过末尾即码流截断。
+    pub fn skip(&mut self, n: usize) -> Result<(), DecodeError> {
+        if self.bits_left() < n {
+            return Err(DecodeError::InvalidData);
+        }
+        self.bit += n;
+        Ok(())
+    }
+
     /// 剩余位数。
     pub const fn bits_left(&self) -> usize {
-        self.buf.len() * 8 - self.bit
+        (self.buf.len() * 8).saturating_sub(self.bit)
     }
 
     /// 已消耗位数。

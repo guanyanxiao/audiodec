@@ -865,8 +865,9 @@ fn aac_lc_22k_with_timescale_44k_is_not_rejected() {
 }
 
 #[test]
-fn asc_sync_extension_sbr_is_rejected_at_open() {
-    // 09 C-51 v4 #4：ASC syncExt 0x2B7 → extAOT=5 → sbrPresent=1 在 open 期拒（哪怕 mdhd == 采样率）
+fn asc_sync_extension_sbr_opens_with_doubled_rate() {
+    // 09 C-51 v4：syncExt 0x2B7 → extAOT=5 → sbrPresent=1 在 open 期接受（SBR 解码），
+    // 标称采样率按 2× 核心率给出（此处 sfi=4 → 44,100 核心 → 88,200）。
     // 位串：AOT=2(00010) sfi=4(0100) ch=2(0010) flags 000，接 0x2B7(01010110111) extAOT=5(00101) sbr=1
     // → 00010010 00010000 01010110 11100101 1 0000000 = 0x12 0x10 0x56 0xE5 0x80
     let asc = vec![0x12u8, 0x10, 0x56, 0xE5, 0x80];
@@ -879,23 +880,44 @@ fn asc_sync_extension_sbr_is_rejected_at_open() {
     };
     let data = build_mp4(&spec);
     let mut src = bytes(&data);
-    // probe 仍报 MP4（探测层不因 SBR 改变）
     assert_eq!(probe(&mut src), Ok(Format::Mp4));
     let mut dec = Mp4AacDecoder::new();
-    assert_eq!(
-        dec.open(Box::new(bytes(&data))).unwrap_err(),
-        DecodeError::HeAacUnsupported
-    );
+    dec.open(Box::new(bytes(&data)))
+        .expect("syncExt 声明的 SBR 必须进入 SBR 解码路径");
+    // 合成帧为零负载、无带内 SBR 扩展，预扫降级不翻倍采样率；仅确认 syncExt 不再在 open 期拒收。
+    let fmt = dec.get_pcm_format();
+    assert_eq!(fmt.channels, 2);
+    assert_eq!(dec.get_total_frames(), Some(2 * 2048));
 }
 
 #[test]
-fn he_mp4_is_rejected_as_he_aac() {
-    // 隐式 SBR（ASC 报 22,050 Hz、`mdhd.timescale` = 44,100）在探测层仍是 MP4，
-    // 但 open 必须明确拒收，错误串与"一般 AAC 不支持"区分（09 C-51、05 T109）。
+fn he_mp4_decodes_sbr_to_doubled_rate() {
+    // 隐式 SBR（ASC 报 22,050 Hz、`mdhd.timescale` = 44,100）：C-51 后 open 成功，
+    // 输出 44,100 Hz / 2ch / f32，帧数 2× 核心（879,866 = ffprobe 时长 19.951610 s）。
     let mut src = bytes(HE_MP4);
     assert_eq!(probe(&mut src), Ok(Format::Mp4));
     let mut dec = Mp4AacDecoder::new();
-    let err = dec.open(Box::new(src)).unwrap_err();
-    assert_eq!(err, DecodeError::HeAacUnsupported);
-    assert_eq!(err.as_str(), "he_aac_unsupported");
+    dec.open(Box::new(src)).expect("he.mp4 必须能打开");
+    let fmt = dec.get_pcm_format();
+    assert_eq!(
+        (fmt.sample_rate, fmt.channels, fmt.sample_format),
+        (44_100, 2, SampleFormat::Float)
+    );
+    assert_eq!(dec.get_total_frames(), Some(879_866));
+    let mut buf = vec![0.0f32; 8192];
+    let mut total = 0usize;
+    let mut peak = 0.0f32;
+    loop {
+        let n = dec.read_f32(&mut buf).expect("SBR 解码失败");
+        if n == 0 {
+            break;
+        }
+        for &v in &buf[..n] {
+            assert!(v.is_finite(), "SBR 输出不得含 NaN/Inf");
+            peak = peak.max(v.abs());
+        }
+        total += n;
+    }
+    assert_eq!(total, 879_866 * 2);
+    assert!(peak > 0.1 && peak < 4.0, "峰值异常: {peak}");
 }

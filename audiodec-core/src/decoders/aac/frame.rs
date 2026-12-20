@@ -4,11 +4,14 @@
 //! → PNS → M/S（仅 CPE，且同一带两侧都是普通码本）→ TNS → IMDCT → 加窗 → 帧间重叠。
 //! 归一化 `2/M` 在合成阶段补（05 T79），变换核本身保持定义式原样。
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use super::adts::SAMPLE_RATES;
 use super::ics::{self, ElementHead, ElementId, IcsInfo};
 use super::imdct::imdct;
 use super::pns::PnsState;
+use super::sbr::{SbrState, ELEM_CPE, ELEM_SCE, SBR_FRAME_SAMPLES};
 use super::spec::SPECTRUM_LEN;
 use super::stereo;
 use super::tns;
@@ -17,6 +20,8 @@ use crate::error::DecodeError;
 
 /// 一帧输出的采样数。
 pub const FRAME_SAMPLES: usize = window::FRAME_LEN;
+/// 单帧每声道输出上限（SBR 双倍上采样后 2048）。
+pub const MAX_FRAME_SAMPLES: usize = SBR_FRAME_SAMPLES;
 /// 短窗单窗谱线数。
 const SHORT_SPEC: usize = 128;
 
@@ -63,6 +68,10 @@ pub struct FrameDecoder {
     scratch: Vec<ElementHead>,
     pns: PnsState,
     channels: Option<usize>,
+    /// SBR 状态（首次检出 `EXT_SBR_DATA` 时分配）。
+    sbr: Option<Box<SbrState>>,
+    /// 当前每帧每声道输出样点数（1024 或 2048）。
+    out_samples: usize,
 }
 
 impl FrameDecoder {
@@ -78,12 +87,19 @@ impl FrameDecoder {
             scratch: Vec::with_capacity(8),
             pns: PnsState::new(),
             channels: None,
+            sbr: None,
+            out_samples: FRAME_SAMPLES,
         }
     }
 
     /// 已知的声道数（首帧之后确定）。
     pub fn channels(&self) -> Option<usize> {
         self.channels
+    }
+
+    /// 当前每帧每声道输出样点数（SBR 激活后为 2048）。
+    pub fn output_samples(&self) -> usize {
+        self.out_samples
     }
 
     /// 解一个 `raw_data_block`，把 PCM 写进 `out`（交错）。
@@ -97,7 +113,7 @@ impl FrameDecoder {
         // 缓冲借出去解块，解完归还：容量跨帧保留，出错也不丢。
         let mut scratch = core::mem::take(&mut self.scratch);
         let parsed = ics::parse_block_into(payload, self.sampling_index, &mut scratch);
-        let result = parsed.and_then(|()| self.decode_parsed(&scratch, out));
+        let result = parsed.and_then(|()| self.decode_parsed(payload, &scratch, out));
         self.scratch = scratch;
         result
     }
@@ -105,6 +121,7 @@ impl FrameDecoder {
     /// 解已解析好的元素序列，输出交错 PCM。
     fn decode_parsed(
         &mut self,
+        payload: &[u8],
         elements: &[ElementHead],
         out: &mut [f32],
     ) -> Result<FrameInfo, DecodeError> {
@@ -198,6 +215,52 @@ impl FrameDecoder {
             if let Some(state) = element.state.get_mut(1) {
                 state.synthesize(&ics1, &tns1, self.sampling_index, &mut spec1, &mut pcm1)?;
             }
+        }
+        let sbr_ext = elements.iter().find_map(|e| e.sbr);
+        let id_aac = if count == 2 { ELEM_CPE } else { ELEM_SCE };
+        if let Some(ext) = sbr_ext {
+            let rate = SAMPLE_RATES
+                .get(usize::from(self.sampling_index))
+                .copied()
+                .ok_or(DecodeError::Unsupported)?;
+            let state = self.sbr.get_or_insert_with(SbrState::new);
+            state.decode_extension(payload, ext.bit, ext.bits, ext.crc, id_aac, rate)?;
+        }
+        if self.sbr.is_some() {
+            self.out_samples = SBR_FRAME_SAMPLES;
+            let mut o0 = [0.0f32; SBR_FRAME_SAMPLES];
+            let mut o1 = [0.0f32; SBR_FRAME_SAMPLES];
+            let state = self.sbr.as_mut().ok_or(DecodeError::Internal)?;
+            state.apply(id_aac, &pcm0, Some(&pcm1), &mut o0, &mut o1);
+            if out.len() < count * SBR_FRAME_SAMPLES {
+                return Err(DecodeError::InvalidArg);
+            }
+            if count == 2 {
+                for (pair, (&l, &r)) in out
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(o0.iter().zip(o1.iter()))
+                {
+                    *pair = [l, r];
+                }
+            } else {
+                for (dst, &src) in out
+                    .get_mut(..SBR_FRAME_SAMPLES)
+                    .ok_or(DecodeError::InvalidArg)?
+                    .iter_mut()
+                    .zip(o0.iter())
+                {
+                    *dst = src;
+                }
+            }
+            return Ok(FrameInfo {
+                channels: count,
+                samples: SBR_FRAME_SAMPLES,
+            });
+        }
+        // 注意：pcm0/pcm1 已在上面写完，按其声道数输出
+        if count == 2 {
             for (pair, (&l, &r)) in out
                 .as_chunks_mut::<2>()
                 .0

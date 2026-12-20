@@ -14,6 +14,8 @@ pub mod latm;
 pub mod pns;
 pub mod pow43;
 pub mod pulse;
+pub mod sbr;
+mod sbrtab;
 pub mod scf;
 pub mod sfb;
 pub mod spec;

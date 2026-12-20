@@ -97,7 +97,7 @@ pub fn substitute(
 /// `no_std` 环境没有 `f32::sqrt`，而噪声带归一化必须与参考实现的 `sqrtf` 逐位一致，
 /// 所以这里用整数平方根 + 最近舍入自己算（不是近似的牛顿迭代），
 /// 结论见 05 T71：与 `sqrtf` 在全部可测输入上逐位相同。
-fn sqrt_f32(x: f32) -> f32 {
+pub(super) fn sqrt_f32(x: f32) -> f32 {
     let bits = x.to_bits();
     let mut exp = ((bits >> 23) & 0xFF) as i32;
     let mut mant = bits & 0x7F_FFFF;

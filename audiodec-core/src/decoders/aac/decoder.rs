@@ -22,8 +22,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::convert::{CastFrom, PcmF32};
-use crate::decoders::aac::adts::{parse_header, AdtsFrames, HEADER_LEN, LEAD_IN_SCAN};
-use crate::decoders::aac::frame::{FrameDecoder, FRAME_SAMPLES};
+use crate::decoders::aac::adts::{
+    parse_header, AdtsFrames, HEADER_LEN, LEAD_IN_SCAN, SAMPLE_RATES,
+};
+use crate::decoders::aac::frame::{FrameDecoder, FRAME_SAMPLES, MAX_FRAME_SAMPLES};
+use crate::decoders::aac::ics::ElementId;
+use crate::decoders::aac::sbr::{SbrState, ELEM_CPE, ELEM_SCE, SBR_FRAME_SAMPLES};
 use crate::decoders::aac::{ics, latm};
 use crate::decoders::Decoder;
 use crate::error::DecodeError;
@@ -43,7 +47,7 @@ pub struct AacDecoder {
     eof: bool,
     fmt: PcmFormat,
     dec: Option<FrameDecoder>,
-    /// 当前帧 PCM（交错 f32），容量 `channels × 1024`。
+    /// 当前帧 PCM（交错 f32），容量 `channels × MAX_FRAME_SAMPLES`。
     pcm: Vec<f32>,
     /// 当前帧首采样帧号。
     frame_start: u64,
@@ -59,6 +63,10 @@ pub struct AacDecoder {
     latm: Option<latm::MuxConfig>,
     /// LATM 位重对齐中转缓冲（容量按帧上限一次性预留）。
     shift: Vec<u8>,
+    /// 标称每帧每声道样点数（1024，SBR 检出后 2048）。
+    nominal_samples: usize,
+    /// 是否已把 `fmt.sample_rate` 翻倍（SBR 仅翻一次）。
+    sbr_rate_applied: bool,
 }
 
 /// 容器类型。
@@ -98,7 +106,7 @@ impl AacDecoder {
             eof: false,
             fmt: PcmFormat::EMPTY,
             dec: None,
-            pcm: vec![0.0f32; 2 * FRAME_SAMPLES],
+            pcm: vec![0.0f32; 2 * MAX_FRAME_SAMPLES],
             frame_start: 0,
             frame_frames: 0,
             cursor: 0,
@@ -106,6 +114,8 @@ impl AacDecoder {
             container: Container::Adts,
             latm: None,
             shift: Vec::new(),
+            nominal_samples: FRAME_SAMPLES,
+            sbr_rate_applied: false,
         }
     }
 
@@ -305,12 +315,19 @@ impl AacDecoder {
         };
         let pcm = self
             .pcm
-            .get_mut(..channels * FRAME_SAMPLES)
+            .get_mut(..channels * MAX_FRAME_SAMPLES)
             .ok_or(DecodeError::Internal)?;
         let dec = self.dec.as_mut().ok_or(DecodeError::Internal)?;
         let info = dec.decode_block(payload, pcm)?;
         if info.channels != channels {
             return Err(DecodeError::InvalidData);
+        }
+        if info.samples > 0 {
+            self.nominal_samples = info.samples;
+            if info.samples == SBR_FRAME_SAMPLES && !self.sbr_rate_applied {
+                self.fmt.sample_rate = self.fmt.sample_rate.saturating_mul(2);
+                self.sbr_rate_applied = true;
+            }
         }
         self.consume(frame.total_len);
         self.frame_start = self.pos;
@@ -443,9 +460,32 @@ impl AacDecoder {
             return Ok(());
         };
         let mut scratch = Vec::with_capacity(8);
-        match ics::parse_block_into(payload, sampling_index, &mut scratch) {
+        if ics::parse_block_into(payload, sampling_index, &mut scratch).is_err() {
+            return Ok(());
+        }
+        let Some(ext) = scratch.iter().find_map(|e| e.sbr) else {
+            return Ok(());
+        };
+        let Some(rate) = SAMPLE_RATES.get(usize::from(sampling_index)).copied() else {
+            return Ok(());
+        };
+        let id_aac = if scratch.iter().any(|e| e.id == ElementId::Cpe) {
+            ELEM_CPE
+        } else {
+            ELEM_SCE
+        };
+        let mut trial = SbrState::new();
+        match trial.decode_extension(payload, ext.bit, ext.bits, ext.crc, id_aac, rate) {
             Err(DecodeError::HeAacUnsupported) => Err(DecodeError::HeAacUnsupported),
-            _ => Ok(()),
+            _ => {
+                // 检出 SBR 扩展：标称帧长与输出采样率按 2× 记（解析失败按 turnoff 纯上采样）。
+                self.nominal_samples = SBR_FRAME_SAMPLES;
+                if !self.sbr_rate_applied {
+                    self.fmt.sample_rate = self.fmt.sample_rate.saturating_mul(2);
+                    self.sbr_rate_applied = true;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -606,9 +646,9 @@ impl Decoder for AacDecoder {
             let Some(cur) = self.peek_frame()? else {
                 return Ok(self.pos);
             };
-            let n = u64::from(FRAME_SAMPLES as u32);
+            let n = u64::from(self.nominal_samples as u32);
             // 当前帧与下一帧都整帧落在目标之前：只消费字节，不解码。
-            // LC 每帧采样数固定（`samples()` 恒 1024），所以留两帧就够补重叠。
+            // 每帧采样数固定（LC 1024，SBR 2048），所以留两帧就够补重叠。
             if self.pos + n + n <= frame {
                 self.consume(cur.total_len);
                 self.pos += n;
