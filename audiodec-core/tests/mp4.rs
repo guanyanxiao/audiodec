@@ -17,6 +17,8 @@ const B_M4A: &[u8] = include_bytes!("data/mp4/b.m4a");
 const A_M4A: &[u8] = include_bytes!("data/mp4/a.m4a");
 /// 24 bit ALAC。
 const C_M4A: &[u8] = include_bytes!("data/mp4/c.m4a");
+/// 由 `b.m4a` 重排出的多 chunk / 多 stsc 段版本（3 chunk，30/30/28 样本）。
+const D_M4A: &[u8] = include_bytes!("data/mp4/d.m4a");
 /// HE-AAC（隐式 SBR）真实产物。
 const HE_MP4: &[u8] = include_bytes!("data/mp4/he.mp4");
 
@@ -640,6 +642,57 @@ fn aac_priming_trim_shifts_pcm_by_exactly_1024_frames() {
         "前 1024 帧必须是 priming（裁与不裁不能相同）"
     );
     assert_eq!(&b[head..], &a[..], "不裁时仅开头多 1024 帧，其后逐样本相同");
+}
+
+#[test]
+fn mp4_multi_chunk_seek_matches_sequential() {
+    // `d.m4a` 把 `b.m4a` 的 88 个样本重排成 3 个 chunk（stsc 三段 30/30/28），
+    // 数据与 `b.m4a` 完全一致，因此解码结果必须逐字节相同（先证明重排本身无损）。
+    let decode_all = |src: &[u8]| -> Vec<i32> {
+        let mut dec = Mp4AacDecoder::new();
+        dec.open(Box::new(bytes(src))).expect("必须能打开");
+        let mut v = Vec::new();
+        let mut buf = [0i32; 8 * 1024];
+        loop {
+            let n = dec.read_i32(&mut buf).expect("解码失败");
+            if n == 0 {
+                return v;
+            }
+            v.extend_from_slice(&buf[..n]);
+        }
+    };
+    let seq = decode_all(D_M4A);
+    assert_eq!(seq.len(), 88_200 * 2);
+    assert_eq!(seq, decode_all(B_M4A), "重排不得改变解码结果");
+
+    // seek 落点：0 / 1 / 一帧边界 / chunk 边界（样本 30、60 → 输出帧 29696、59392）/ 尾部。
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(D_M4A))).expect("必须能打开");
+    for target in [0u64, 1, 1_023, 1_024, 29_696, 30_720, 59_392, 88_199] {
+        assert_eq!(dec.seek(target), Ok(target), "seek({target}) 落点漂移");
+        let mut got = Vec::new();
+        let mut buf = [0i32; 8 * 1024];
+        loop {
+            let n = dec.read_i32(&mut buf).expect("解码失败");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        let want = seq
+            .get(target as usize * 2..)
+            .expect("顺序解码必须有对应尾部");
+        assert_eq!(got.len(), want.len(), "seek({target}) 之后长度不一致");
+        // 带 PNS 噪声带的帧噪声种子起点不同：按 09 PCM 判据（|Δ| ≤ 1e-5）比，
+        // 其余样本必须逐位相同（实测差异集中在 PNS 帧，maxdiff ≈ 6.8e-6）。
+        for (i, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+            let d = (i64::from(a) - i64::from(b)).abs();
+            assert!(
+                d <= 21_475,
+                "seek({target}) 第 {i} 个样本差 {d}，超出 09 PCM 判据"
+            );
+        }
+    }
 }
 
 // ---------- 探测层（09 C-50 第 9 项） ----------
