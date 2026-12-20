@@ -24,23 +24,23 @@
 
 ## 一、下载哪个包
 
-> **1.2.0 尚未出 zip 包**：下表的包名与校验命令仍是 `v1.1.3` 的既有产物，源码 tag 与包名在下次出包时统一升到 1.2.0。
+> 下表包名与校验命令对应 GitHub Release `v1.2.0` 的 7 个平台 zip（源码 tag `v1.2.0` 推送后由 `release.yml` 自动打出）。
 
 | 文件 | 给谁用 | 内容 |
 | --- | --- | --- |
-| `audiodec-1.1.3-win64.zip` | Windows x64（C/C++/C#/Python ctypes） | `audiodec_ffi.dll` + `audiodec_ffi.dll.lib` + 静态库 + `.pdb` + 头文件 |
-| `audiodec-1.1.3-linux-x64.zip` | Linux x86_64 | `libaudiodec_ffi.so` + `.a` + 头文件 |
-| `audiodec-1.1.3-linux-arm64.zip` | Linux ARM64（树莓派 64 位、ARM 服务器） | 同上 |
-| `audiodec-1.1.3-android.zip` | Android（NDK 编译的 JNI 壳） | `jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudiodec_ffi.so` + 头文件 |
-| `audiodec-1.1.3-macos-universal.zip` | macOS（Intel + Apple Silicon 通用） | `libaudiodec_ffi.dylib`（universal）+ `.a` + 头文件 |
-| `audiodec-1.1.3-ios.zip` | iOS | 真机 / 模拟器静态库 `.a` + 头文件（iOS 不允许动态库） |
+| `audiodec-1.2.0-win64.zip` | Windows x64（C/C++/C#/Python ctypes） | `audiodec_ffi.dll` + `audiodec_ffi.dll.lib` + 静态库 + `.pdb` + 头文件 |
+| `audiodec-1.2.0-linux-x64.zip` | Linux x86_64 | `libaudiodec_ffi.so` + `.a` + 头文件 |
+| `audiodec-1.2.0-linux-arm64.zip` | Linux ARM64（树莓派 64 位、ARM 服务器） | 同上 |
+| `audiodec-1.2.0-android.zip` | Android（NDK 编译的 JNI 壳） | `jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudiodec_ffi.so` + 头文件 |
+| `audiodec-1.2.0-macos-universal.zip` | macOS（Intel + Apple Silicon 通用） | `libaudiodec_ffi.dylib`（universal）+ `.a` + 头文件 |
+| `audiodec-1.2.0-ios.zip` | iOS | 真机 / 模拟器静态库 `.a` + 头文件（iOS 不允许动态库） |
 
 每个包旁边都有同名 `.sha256`，下载后可校验：
 
 ```
-Windows : certutil -hashfile audiodec-1.1.3-win64.zip SHA256
-Linux   : sha256sum -c audiodec-1.1.3-linux-x64.zip.sha256
-macOS   : shasum -a 256 -c audiodec-1.1.3-macos-universal.zip.sha256
+Windows : certutil -hashfile audiodec-1.2.0-win64.zip SHA256
+Linux   : sha256sum -c audiodec-1.2.0-linux-x64.zip.sha256
+macOS   : shasum -a 256 -c audiodec-1.2.0-macos-universal.zip.sha256
 ```
 
 所有包内都带：库本体、`audio_decoder.h`、`NOTICE`、`README.txt`（本说明的精简版）。
@@ -187,7 +187,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 ## 七、版本口径
 
-本包与 tag `v1.1.3` 的源码一一对应（1.2.0 已发源码 tag、未出 zip 包，故包名仍为 1.1.3）。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
+本包与 tag `v1.2.0` 的源码一一对应（包名 `audiodec-1.2.0-*.zip`）。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
 包名、包内说明、程序集版本都从它派生，不在别处另写一份。
 
 工程侧的验收记录（G1–G7 证据、fuzz 账、裁定书）在仓库里：`release-notes/v1.0.0.md`、`09-规范冲突裁定书.md`、`05-已知陷阱与CVE素材库.md`。
