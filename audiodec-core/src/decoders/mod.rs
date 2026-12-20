@@ -3,6 +3,7 @@
 pub mod aac;
 pub mod flac;
 pub mod mp3;
+pub mod mp4;
 pub mod wav;
 
 use alloc::boxed::Box;

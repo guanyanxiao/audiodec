@@ -16,6 +16,8 @@
 | `aac/aac_44100_2_192k.aac` | AAC-LC 44100 Hz 立体声 192 kbps 1.04 s | **畸形样本的基准文件** | 同上，`-b:a 192k` |
 | `aac/aac_48000_2_256k.aac` | AAC-LC 48000 Hz 立体声 256 kbps 1.02 s | 最高档位 | `ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1.02" -ac 2 -c:a aac -b:a 256k out.aac` |
 | `mp3/mixed_header_sr_ch.mp3` | MPEG-2 8000 Hz 单声道 1.32 s，帧头采样率/声道声明不一致 | 逐帧头校验（不信首帧） | 由 8 kHz 源编码后按帧改写帧头字段构造 |
+| `mp4/b.m4a` | MP4/AAC-LC 44100 Hz 立体声 2 s，23193 B；`stsz` 88 变长样本（22034 B）、`stsc` 单段、`stco` 单 chunk @44、`stts` 87×1024+1×136、`elst` `media_time=1024` | MP4 容器（09 C-50）表结构与 priming | `ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2" -ac 2 -c:a aac -b:a 128k out.m4a` |
+| `mp4/a.m4a` | MP4/ALAC 44100 Hz 立体声 2 s，34974 B；cookie `frameLength=4096, bitDepth=16, pb/mb/kb=40/10/14`、22 帧（34151 B）、`elst` `media_time=0` | MP4 容器 + ALAC 配置与逐字节门禁 | 同上，`-c:a alac` |
 | `no_seektable.flac` | FLAC 22050 Hz 单声道 20 s，783497 B，`min_block=max_block=2304`，`total=441000`，**无 SEEKTABLE** | 帧头锚点定位的基准样本 | `ffmpeg -f lavfi -i "anoisesrc=color=pink:sample_rate=22050:duration=20" -ac 1 -c:a flac -write_seekpoints 0 out.flac` |
 
 ## 二、畸形样本（均由 `aac_44100_2_192k.aac` 逐字节改写或截断而来）

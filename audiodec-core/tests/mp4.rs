@@ -1,0 +1,583 @@
+//! MP4 容器（09 C-50）：表结构与 ADTS 合成验证。
+//!
+//! 真实产物（`data/mp4/*.m4a`）核对取证数字；边界情况（多 chunk / `co64` / 无 `elst` /
+//! fragmented / 表不一致 / 截断）用现场拼的 MP4 覆盖，避免依赖外部可执行文件。
+
+use std::sync::Arc;
+
+use audiodec_core::decoders::mp4::{parse, Mp4AacDecoder, Mp4AacSource, Mp4Codec};
+use audiodec_core::{AudioSource, BytesSource, DecodeError, Decoder, SeekFrom, SourceError};
+
+/// 取证用的 AAC-LC 样本（ffmpeg 4.4.2，sine 440，44.1k/2ch/2s，128 kbps）。
+const B_M4A: &[u8] = include_bytes!("data/mp4/b.m4a");
+/// 取证用的 ALAC 样本（同源，`-c:a alac`）。
+const A_M4A: &[u8] = include_bytes!("data/mp4/a.m4a");
+
+// ---------- MP4 拼装 ----------
+
+fn bx(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(typ);
+    out.extend_from_slice(body);
+    out
+}
+
+/// 带 version/flags 的 FullBox 体。
+fn full(version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.push(version);
+    out.extend_from_slice(&flags.to_be_bytes()[1..]);
+    out.extend_from_slice(body);
+    out
+}
+
+fn desc(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let mut len = body.len();
+    let mut buf = [0u8; 4];
+    let mut n = 0;
+    loop {
+        buf[n] = (len & 0x7F) as u8;
+        len >>= 7;
+        n += 1;
+        if len == 0 {
+            break;
+        }
+    }
+    for i in (0..n).rev() {
+        let last = i == 0;
+        out.push(buf[i] | if last { 0 } else { 0x80 });
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+/// `mp4a` 的 `esds`（LC、44.1 kHz、2ch）。
+fn esds_lc() -> Vec<u8> {
+    let asc = [0x12u8, 0x10];
+    let mut dcd = vec![0x40, 0x15, 0, 0, 0, 0, 0, 1, 0xF4, 0, 0, 1, 0x54];
+    dcd.extend_from_slice(&desc(0x05, &asc));
+    let mut es = vec![0, 1, 0];
+    es.extend_from_slice(&desc(0x04, &dcd));
+    let mut body = vec![0u8; 4];
+    body.extend_from_slice(&desc(0x03, &es));
+    bx(b"esds", &body)
+}
+
+/// 24 字节 ALAC magic cookie（16 bit、2ch、44100、4096 帧）。
+fn alac_cookie() -> [u8; 24] {
+    let mut c = [0u8; 24];
+    c[0..4].copy_from_slice(&4096u32.to_be_bytes());
+    c[4] = 0; // compatibleVersion
+    c[5] = 16; // bitDepth
+    c[6] = 40; // pb
+    c[7] = 10; // mb
+    c[8] = 14; // kb
+    c[9] = 2; // channels
+    c[10..12].copy_from_slice(&255u16.to_be_bytes()); // maxRun
+    c[12..16].copy_from_slice(&(4096u32 * 4 + 4).to_be_bytes()); // maxFrameBytes
+    c[16..20].copy_from_slice(&141_120u32.to_be_bytes()); // avgBitRate
+    c[20..24].copy_from_slice(&44_100u32.to_be_bytes());
+    c
+}
+
+/// 构造参数。
+struct Spec {
+    /// 每样本字节数。
+    sizes: Vec<u32>,
+    /// 每 chunk 的样本数。
+    chunks: Vec<u32>,
+    /// `stts` 段（`count`, `delta`）。
+    stts: Vec<(u32, u32)>,
+    /// `elst` 首项 `media_time`；`None` 表示不带 `edts`。
+    media_time: Option<i32>,
+    /// 用 `co64` 而非 `stco`。
+    co64: bool,
+    /// `moov` 放在 `mdat` 之前。
+    moov_first: bool,
+    /// 样本条目：`mp4a` 或 `alac`。
+    alac: bool,
+    /// `stsc` 覆盖（`None` 时按 `chunks` 合并成段）。
+    stsc_override: Option<Vec<(u32, u32)>>,
+    /// 顶层追加的额外盒（测拒绝路径）。
+    extra: Vec<Vec<u8>>,
+}
+
+impl Default for Spec {
+    fn default() -> Self {
+        Self {
+            sizes: Vec::new(),
+            chunks: Vec::new(),
+            stts: Vec::new(),
+            media_time: Some(0),
+            co64: false,
+            moov_first: false,
+            alac: false,
+            stsc_override: None,
+            extra: Vec::new(),
+        }
+    }
+}
+
+fn sample_entry(spec: &Spec) -> Vec<u8> {
+    let mut prefix = Vec::new();
+    prefix.extend_from_slice(&[0u8; 6]); // reserved
+    prefix.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    prefix.extend_from_slice(&[0u8; 8]); // version/revision/vendor
+    prefix.extend_from_slice(&2u16.to_be_bytes()); // channelcount
+    prefix.extend_from_slice(&16u16.to_be_bytes()); // samplesize
+    prefix.extend_from_slice(&[0u8; 4]); // pre_defined + reserved
+    prefix.extend_from_slice(&(44_100u32 << 16).to_be_bytes()); // samplerate 16.16
+    if spec.alac {
+        let mut inner = vec![0u8; 4];
+        inner.extend_from_slice(&alac_cookie());
+        prefix.extend_from_slice(&bx(b"alac", &inner));
+        bx(b"alac", &prefix)
+    } else {
+        prefix.extend_from_slice(&esds_lc());
+        bx(b"mp4a", &prefix)
+    }
+}
+
+fn build_moov(spec: &Spec, base: u64) -> Vec<u8> {
+    let stsd = bx(
+        b"stsd",
+        &full(
+            0,
+            0,
+            &[0, 0, 0, 1]
+                .iter()
+                .chain(sample_entry(spec).iter())
+                .copied()
+                .collect::<Vec<u8>>(),
+        ),
+    );
+
+    let mut stts_body = (spec.stts.len() as u32).to_be_bytes().to_vec();
+    for &(count, delta) in &spec.stts {
+        stts_body.extend_from_slice(&count.to_be_bytes());
+        stts_body.extend_from_slice(&delta.to_be_bytes());
+    }
+    let stts = bx(b"stts", &full(0, 0, &stts_body));
+
+    let stsc_entries = match &spec.stsc_override {
+        Some(v) => v.clone(),
+        None => {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for (i, &n) in spec.chunks.iter().enumerate() {
+                let first = i as u32 + 1;
+                match runs.last() {
+                    Some(&(_, prev)) if prev == n => {}
+                    _ => runs.push((first, n)),
+                }
+            }
+            runs
+        }
+    };
+    let mut stsc_body = (stsc_entries.len() as u32).to_be_bytes().to_vec();
+    for &(first, spc) in &stsc_entries {
+        stsc_body.extend_from_slice(&first.to_be_bytes());
+        stsc_body.extend_from_slice(&spc.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
+    }
+    let stsc = bx(b"stsc", &full(0, 0, &stsc_body));
+
+    let mut stsz_body = 0u32.to_be_bytes().to_vec();
+    stsz_body.extend_from_slice(&(spec.sizes.len() as u32).to_be_bytes());
+    for &s in &spec.sizes {
+        stsz_body.extend_from_slice(&s.to_be_bytes());
+    }
+    let stsz = bx(b"stsz", &full(0, 0, &stsz_body));
+
+    // chunk 偏移：样本在 mdat 里连续排列。
+    let mut offsets = Vec::with_capacity(spec.chunks.len());
+    let mut at = base;
+    let mut idx = 0usize;
+    for &n in &spec.chunks {
+        offsets.push(at);
+        for _ in 0..n {
+            at += u64::from(*spec.sizes.get(idx).unwrap_or(&0));
+            idx += 1;
+        }
+    }
+    let chunks = if spec.co64 {
+        let mut body = (offsets.len() as u32).to_be_bytes().to_vec();
+        for off in &offsets {
+            body.extend_from_slice(&off.to_be_bytes());
+        }
+        bx(b"co64", &full(0, 0, &body))
+    } else {
+        let mut body = (offsets.len() as u32).to_be_bytes().to_vec();
+        for off in &offsets {
+            body.extend_from_slice(&(*off as u32).to_be_bytes());
+        }
+        bx(b"stco", &full(0, 0, &body))
+    };
+
+    let stbl = bx(b"stbl", &[stsd, stts, stsc, stsz, chunks].concat());
+    let minf = bx(b"minf", &stbl);
+    let mut hdlr_body = vec![0u8; 4];
+    hdlr_body.extend_from_slice(b"soun");
+    hdlr_body.extend_from_slice(&[0u8; 12]);
+    hdlr_body.extend_from_slice(b"\0");
+    let hdlr = bx(b"hdlr", &full(0, 0, &hdlr_body));
+    let mut mdhd_body = vec![0u8; 8];
+    mdhd_body.extend_from_slice(&44_100u32.to_be_bytes()); // timescale
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes()); // duration
+    mdhd_body.extend_from_slice(&[0u8; 4]); // language + pre_defined
+    let mdhd = bx(b"mdhd", &full(0, 0, &mdhd_body));
+    let mdia = bx(b"mdia", &[mdhd, hdlr, minf].concat());
+
+    let mut trak_children = Vec::new();
+    if let Some(mt) = spec.media_time {
+        let mut elst_body = 1u32.to_be_bytes().to_vec();
+        elst_body.extend_from_slice(&88_200u32.to_be_bytes());
+        elst_body.extend_from_slice(&mt.to_be_bytes());
+        elst_body.extend_from_slice(&[0, 1, 0, 0]);
+        trak_children.push(bx(b"edts", &bx(b"elst", &full(0, 0, &elst_body))));
+    }
+    trak_children.push(mdia);
+    let trak = bx(b"trak", &trak_children.concat());
+
+    let mut mvhd_body = vec![0u8; 8];
+    mvhd_body.extend_from_slice(&1000u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&2000u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&[0u8; 80]);
+    let mvhd = bx(b"mvhd", &full(0, 0, &mvhd_body));
+
+    bx(b"moov", &[mvhd, trak].concat())
+}
+
+fn build_mp4(spec: &Spec) -> Vec<u8> {
+    let mut ftyp_body = b"M4A ".to_vec();
+    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"M4A isom");
+    let ftyp = bx(b"ftyp", &ftyp_body);
+
+    let mdat_body_len: u32 = spec.sizes.iter().sum();
+    let padding = vec![0x5Au8; mdat_body_len as usize];
+
+    // 第一遍量出 moov 长度，第二遍用真实 mdat 起点重算 chunk 偏移。
+    let moov_len = build_moov(spec, 0).len() as u64;
+    let base = if spec.moov_first {
+        ftyp.len() as u64 + moov_len + 8
+    } else {
+        ftyp.len() as u64 + 8
+    };
+    let moov = build_moov(spec, base);
+    assert_eq!(moov.len() as u64, moov_len, "moov 长度必须与偏移无关");
+
+    let mdat = bx(b"mdat", &padding);
+    let mut out = ftyp;
+    if spec.moov_first {
+        out.extend_from_slice(&moov);
+        out.extend_from_slice(&mdat);
+    } else {
+        out.extend_from_slice(&mdat);
+        out.extend_from_slice(&moov);
+    }
+    for extra in &spec.extra {
+        out.extend_from_slice(extra);
+    }
+    out
+}
+
+fn bytes(data: &[u8]) -> BytesSource {
+    BytesSource::new(Arc::from(data))
+}
+
+/// 不可 seek 的包装源（模拟流）。
+struct NoSeek {
+    inner: BytesSource,
+}
+
+impl AudioSource for NoSeek {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+        self.inner.read(buf)
+    }
+
+    fn seek(&mut self, _pos: SeekFrom) -> Result<u64, SourceError> {
+        Err(SourceError::Unsupported)
+    }
+
+    fn position(&self) -> u64 {
+        self.inner.position()
+    }
+
+    fn len_hint(&self) -> Option<u64> {
+        None
+    }
+
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn peek(&mut self, _buf: &mut [u8]) -> Result<usize, SourceError> {
+        Err(SourceError::Unsupported)
+    }
+}
+
+// ---------- 真实产物 ----------
+
+#[test]
+fn mp4_aac_lc_tables_match_evidence() {
+    let mut src = bytes(B_M4A);
+    let track = parse(&mut src).expect("b.m4a 必须能解");
+    match track.codec() {
+        Mp4Codec::AacLc(cfg) => {
+            assert_eq!(cfg.sample_rate, 44_100);
+            assert_eq!(cfg.sampling_index, 4);
+            assert_eq!(cfg.channels, 2);
+        }
+        other => panic!("期望 AAC-LC，得到 {other:?}"),
+    }
+    // 取证：88 个变长样本、合计 22,034 B；stco 单 chunk @44；stts = 87×1024 + 1×136。
+    assert_eq!(track.sample_count(), 88);
+    let sum: u64 = (0..88)
+        .map(|i| u64::from(track.sample_size(i).unwrap()))
+        .sum();
+    assert_eq!(sum, 22_034);
+    assert_eq!(track.sample_loc(0).unwrap().phys, 44);
+    assert_eq!(track.timescale(), 44_100);
+    // 时长 89,224 帧，`elst.media_time = 1024` 一帧 priming。
+    assert_eq!(track.priming_frames(), 1024);
+    assert_eq!(track.total_frames(), 89_224 - 1024);
+    // 合成流 = 每样本 +7 字节 ADTS 头。
+    assert_eq!(track.stream_len(), 22_034 + 88 * 7);
+    // 第 2 个样本的物理/虚拟偏移必须按前一样本长度递推。
+    let first = track.sample_size(0).unwrap();
+    assert_eq!(track.sample_loc(1).unwrap().phys, 44 + u64::from(first));
+    assert_eq!(track.sample_loc(1).unwrap().virt, 7 + u64::from(first));
+}
+
+#[test]
+fn mp4_alac_cookie_and_tables() {
+    let mut src = bytes(A_M4A);
+    let track = parse(&mut src).expect("a.m4a 必须能解");
+    let cfg = match track.codec() {
+        Mp4Codec::Alac(cfg) => cfg,
+        other => panic!("期望 ALAC，得到 {other:?}"),
+    };
+    // 取证 cookie：frameLength 4096、bitDepth 16、pb/mb/kb=40/10/14、2ch、44100。
+    assert_eq!(cfg.frame_length, 4096);
+    assert_eq!(cfg.bit_depth, 16);
+    assert_eq!((cfg.pb, cfg.mb, cfg.kb), (40, 10, 14));
+    assert_eq!(cfg.channels, 2);
+    assert_eq!(cfg.sample_rate, 44_100);
+    assert_eq!(track.sample_count(), 22);
+    let sum: u64 = (0..22)
+        .map(|i| u64::from(track.sample_size(i).unwrap()))
+        .sum();
+    assert_eq!(sum, 34_151);
+    // ALAC 不插头，合成流长度 = 样本字节总和。
+    assert_eq!(track.stream_len(), 34_151);
+    // `elst.media_time = 0`：不裁。
+    assert_eq!(track.priming_frames(), 0);
+    assert_eq!(track.total_frames(), 88_200);
+}
+
+// ---------- 现场构造的边界 ----------
+
+fn multi_chunk_spec() -> Spec {
+    // 20 chunk / stsc 三段（24、22、12）：样本 24*1 + 22*18 + 12*1 = 432。
+    let mut chunks = vec![22u32; 18];
+    chunks.insert(0, 24);
+    chunks.push(12);
+    let count: u32 = chunks.iter().sum();
+    Spec {
+        sizes: vec![37; count as usize],
+        chunks,
+        stts: vec![(count, 2048)],
+        media_time: None,
+        co64: true,
+        moov_first: true,
+        alac: false,
+        stsc_override: None,
+        extra: Vec::new(),
+    }
+}
+
+#[test]
+fn mp4_multi_chunk_stsc_and_co64() {
+    let spec = multi_chunk_spec();
+    let file = build_mp4(&spec);
+    let mut src = bytes(&file);
+    let track = parse(&mut src).expect("多 chunk + co64 必须能解");
+    assert_eq!(track.sample_count(), 432);
+    assert_eq!(track.total_frames(), 432 * 2048);
+    // 无 edts → 不裁。
+    assert_eq!(track.priming_frames(), 0);
+    // 第 2 段的首样本（第 25 个）虚拟偏移 = 24 × (37+7)。
+    assert_eq!(track.sample_loc(24).unwrap().virt, 24 * 44);
+    // 虚拟偏移反查：chunk 边界与 chunk 中部都要落在正确的样本上。
+    for (virt, want) in [(0u64, 0u32), (44, 1), (24 * 44, 24), (25 * 44, 25)] {
+        let (sample, start) = track.virt_to_sample(virt).expect("反查必须在范围内");
+        assert_eq!(sample, want);
+        assert!(start <= virt);
+    }
+    // 末样本在合成流末段内。
+    let last = track.sample_loc(431).unwrap();
+    assert_eq!(last.virt + 44, track.stream_len());
+}
+
+#[test]
+fn mp4_stsc_sample_count_mismatch_is_invalid_data() {
+    let mut spec = multi_chunk_spec();
+    // stsc 声称每个 chunk 只有一个样本：与 stsz/stts 的 432 对不上。
+    spec.stsc_override = Some(vec![(1, 1)]);
+    let file = build_mp4(&spec);
+    let mut src = bytes(&file);
+    assert_eq!(parse(&mut src).err(), Some(DecodeError::InvalidData));
+}
+
+#[test]
+fn mp4_fragmented_rejected() {
+    let mut spec = Spec {
+        sizes: vec![10, 10],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        ..Spec::default()
+    };
+    spec.extra.push(bx(b"moof", &[0u8; 8]));
+    let file = build_mp4(&spec);
+    let mut src = bytes(&file);
+    assert_eq!(parse(&mut src).err(), Some(DecodeError::Unsupported));
+}
+
+#[test]
+fn mp4_moov_before_mdat_supported_and_moov_after_on_stream_rejected() {
+    let spec = Spec {
+        sizes: vec![10, 10],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        moov_first: true,
+        ..Spec::default()
+    };
+    let file = build_mp4(&spec);
+    // 可 seek：两种顺序都能解。
+    assert!(parse(&mut bytes(&file)).is_ok());
+
+    let mut spec2 = spec;
+    spec2.moov_first = false;
+    let file2 = build_mp4(&spec2);
+    assert!(parse(&mut bytes(&file2)).is_ok());
+
+    // 不可 seek + moov 在后 → Unsupported（09 C-50 第 5 项）。
+    let mut stream = NoSeek {
+        inner: bytes(&file2),
+    };
+    assert_eq!(parse(&mut stream).err(), Some(DecodeError::Unsupported));
+}
+
+#[test]
+fn mp4_truncated_tail_is_invalid_data() {
+    let spec = Spec {
+        sizes: vec![10, 10],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        ..Spec::default()
+    };
+    let file = build_mp4(&spec);
+    let cut = &file[..file.len() - 6];
+    let mut src = bytes(cut);
+    assert_eq!(parse(&mut src).err(), Some(DecodeError::InvalidData));
+}
+
+#[test]
+fn mp4_unknown_brand_rejected() {
+    let spec = Spec {
+        sizes: vec![10, 10],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        ..Spec::default()
+    };
+    let mut file = build_mp4(&spec);
+    file[8..12].copy_from_slice(b"3gp5");
+    let mut src = bytes(&file);
+    assert_eq!(parse(&mut src).err(), Some(DecodeError::Unsupported));
+}
+
+#[test]
+fn mp4_adts_synthesis_interleaves_headers() {
+    let spec = Spec {
+        sizes: vec![3, 5],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        ..Spec::default()
+    };
+    let file = build_mp4(&spec);
+    let mut src = Mp4AacSource::open(Box::new(bytes(&file))).expect("合成流必须能开");
+    let mut out = [0u8; 64];
+    let mut got = 0usize;
+    loop {
+        let n = src.read(&mut out[got..]).expect("读合成流失败");
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    assert_eq!(got, 7 + 3 + 7 + 5);
+    // 第一帧：ADTS 头 + 3 字节 payload（mdat 里全是 0x5A）。
+    assert_eq!(out[0], 0xFF);
+    assert_eq!(out[1], 0xF1);
+    assert_eq!(out[2], (1u8 << 6) | (4 << 2));
+    assert_eq!(out[3], (2 << 6) | (((7 + 3) >> 11) as u8 & 0x03));
+    assert_eq!(out[4], (((7 + 3) >> 3) & 0xFF) as u8);
+    assert_eq!(out[5], ((((7 + 3) & 0x07) as u8) << 5) | 0x1F);
+    assert_eq!(out[6], 0xFC);
+    assert_eq!(&out[7..10], &[0x5A, 0x5A, 0x5A]);
+    assert_eq!(out[10], 0xFF);
+    assert_eq!(&out[17..22], &[0x5A; 5]);
+}
+
+#[test]
+fn mp4_source_seek_matches_sequential() {
+    let spec = multi_chunk_spec();
+    let file = build_mp4(&spec);
+    let mut whole = Vec::new();
+    {
+        let mut src = Mp4AacSource::open(Box::new(bytes(&file))).expect("开流失败");
+        let mut buf = [0u8; 97];
+        loop {
+            let n = src.read(&mut buf).expect("读失败");
+            if n == 0 {
+                break;
+            }
+            whole.extend_from_slice(&buf[..n]);
+        }
+    }
+    let mut src = Mp4AacSource::open(Box::new(bytes(&file))).expect("开流失败");
+    for target in [0u64, 44, 24 * 44, 1000, whole.len() as u64] {
+        let landed = src.seek(SeekFrom::Start(target)).expect("seek 失败");
+        assert_eq!(landed, target);
+        let mut buf = vec![0u8; 4096];
+        let n = src.read(&mut buf).expect("seek 后读失败");
+        assert_eq!(
+            &buf[..n],
+            &whole[target as usize..target as usize + n],
+            "目标 {target}"
+        );
+    }
+}
+
+#[test]
+fn mp4_aac_decoder_trims_priming_and_counts_frames() {
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(B_M4A))).expect("b.m4a 必须能打开");
+    let mut total = 0u64;
+    let mut buf = [0i16; 2 * 1024];
+    loop {
+        let n = dec.read_i16(&mut buf).expect("解码失败");
+        if n == 0 {
+            break;
+        }
+        assert_eq!(n % 2, 0);
+        total += (n / 2) as u64;
+    }
+    // 88 个样本解出 90,112 帧；裁头 1024（`elst.media_time`）+ 裁尾 888（`stts` 末样本 136 与
+    // 1024 的差）后 = 88,200 帧 = 2 s × 44.1 kHz，与 ffmpeg 解 `b.m4a` 的 352,800 B 一致。
+    assert_eq!(total, 88_200);
+    assert_eq!(dec.get_total_frames(), Some(88_200));
+    assert_eq!(dec.get_position(), 88_200);
+}
