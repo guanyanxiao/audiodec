@@ -19,6 +19,7 @@
 | `mp4/b.m4a` | MP4/AAC-LC 44100 Hz 立体声 2 s，23193 B；`stsz` 88 变长样本（22034 B）、`stsc` 单段、`stco` 单 chunk @44、`stts` 87×1024+1×136、`elst` `media_time=1024` | MP4 容器（09 C-50）表结构与 priming | `ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2" -ac 2 -c:a aac -b:a 128k out.m4a` |
 | `mp4/a.m4a` | MP4/ALAC 44100 Hz 立体声 2 s，34974 B；cookie `frameLength=4096, bitDepth=16, pb/mb/kb=40/10/14`、22 帧（34151 B）、`elst` `media_time=0` | MP4 容器 + ALAC 配置与逐字节门禁 | 同上，`-c:a alac` |
 | `mp4/c.m4a` | MP4/ALAC 44100 Hz 立体声 24 bit 0.25 s，27489 B；`bits_per_raw_sample=24`、`frame_length=4096` | 24 bit ALAC 路径 | `ffmpeg -f lavfi -i "sine=frequency=660:sample_rate=44100:duration=0.25" -ac 2 -c:a alac -sample_fmt s32p out.m4a` |
+| `mp4/he.mp4` | HE-AAC（隐式 SBR）真实产物 163514 B，来源 `https://samples.ffmpeg.org/A-codecs/AAC/ct_nero-heaac.mp4`；`moov` 在前、20 chunk、`stsc` 三段 24/22/12、432 样本、无 `elst` | 隐式 SBR 拒收与多 chunk/多 stsc 段覆盖（09 C-50/C-51、05 T109） | `curl -sL -o he.mp4 https://samples.ffmpeg.org/A-codecs/AAC/ct_nero-heaac.mp4` |
 | `mp4/a.s16le` | `a.m4a` 的裸 PCM（352800 B），**与源 WAV 的 PCM 逐字节一致** | ALAC 逐字节门禁（同时钉住无损） | `ffmpeg -i a.m4a -f s16le -acodec pcm_s16le a.s16le` |
 | `mp4/c.s32le` | `c.m4a` 的裸 PCM（88200 B，24 bit 左对齐到 32 bit） | 24 bit ALAC 对拍 | `ffmpeg -i c.m4a -f s32le -acodec pcm_s32le c.s32le` |
 | `no_seektable.flac` | FLAC 22050 Hz 单声道 20 s，783497 B，`min_block=max_block=2304`，`total=441000`，**无 SEEKTABLE** | 帧头锚点定位的基准样本 | `ffmpeg -f lavfi -i "anoisesrc=color=pink:sample_rate=22050:duration=20" -ac 1 -c:a flac -write_seekpoints 0 out.flac` |

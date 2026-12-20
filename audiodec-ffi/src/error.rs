@@ -60,6 +60,8 @@ pub mod reason {
     pub const SEEK_UNSUPPORTED: &str = "seek_unsupported";
     /// 内部错误（含 panic 被捕获）。
     pub const INTERNAL: &str = "internal";
+    /// HE-AAC（SBR/PS）未支持，与一般 `format_not_implemented` 区分（09 C-51）。
+    pub const HE_AAC_UNSUPPORTED: &str = "he_aac_unsupported";
 }
 
 use audiodec_core::DecodeError;
@@ -79,5 +81,6 @@ pub fn map_decode(err: DecodeError) -> (i32, &'static str) {
         DecodeError::NotAac => (UNSUPPORTED, reason::FORMAT_NOT_IMPLEMENTED),
         DecodeError::HeaderNotFound => (INVALID_DATA, reason::INVALID_DATA),
         DecodeError::Internal => (INTERNAL, reason::INTERNAL),
+        DecodeError::HeAacUnsupported => (UNSUPPORTED, reason::HE_AAC_UNSUPPORTED),
     }
 }

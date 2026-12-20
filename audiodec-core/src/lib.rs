@@ -24,8 +24,10 @@ pub mod probe;
 pub mod source;
 
 pub use decoders::aac::AacDecoder;
+pub use decoders::alac::AlacDecoder;
 pub use decoders::flac::{FlacDecoder, OggFlacDecoder, OggFlacSource};
 pub use decoders::mp3::Mp3Decoder;
+pub use decoders::mp4::Mp4AacDecoder;
 pub use decoders::wav::WavDecoder;
 pub use decoders::Decoder;
 pub use error::{DecodeError, SourceError};

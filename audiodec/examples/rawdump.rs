@@ -10,7 +10,10 @@
 use std::io::{self, Write};
 
 use audiodec::core::probe::{probe, Format};
-use audiodec::core::{Decoder, FlacDecoder, OggFlacDecoder, WavDecoder};
+use audiodec::core::{
+    AacDecoder, AlacDecoder, Decoder, FlacDecoder, Mp3Decoder, Mp4AacDecoder, OggFlacDecoder,
+    WavDecoder,
+};
 use audiodec::io::FileSource;
 
 fn main() -> Result<(), String> {
@@ -27,7 +30,10 @@ fn main() -> Result<(), String> {
         Format::Flac => Box::new(FlacDecoder::new()),
         Format::OggFlac => Box::new(OggFlacDecoder::new()),
         Format::Wav => Box::new(WavDecoder::new()),
-        other => return Err(format!("{} 暂不支持", other.as_str())),
+        Format::Mp4 => Box::new(Mp4AacDecoder::new()),
+        Format::Alac => Box::new(AlacDecoder::new()),
+        Format::Aac => Box::new(AacDecoder::new()),
+        Format::Mp3 => Box::new(Mp3Decoder::new()),
     };
     decoder.open(Box::new(src)).map_err(|e| format!("{e:?}"))?;
 

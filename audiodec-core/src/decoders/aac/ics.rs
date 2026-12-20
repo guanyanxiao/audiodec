@@ -499,7 +499,15 @@ pub fn parse_element(
                     .ok_or(DecodeError::InvalidData)?;
             }
             head.fill_bytes = count as u32;
-            skip_bits(br, count * 8)?;
+            // 首个 4 位是 `extension_payload_type`：0x0D/0x0E 即 SBR 扩展数据，
+            // 本库不解 SBR，必须显式拒（09 C-51、05 T109：静默降半带宽比不支持更危险）。
+            if count > 0 {
+                let ext = br.read(4)?;
+                if ext == 0x0D || ext == 0x0E {
+                    return Err(DecodeError::HeAacUnsupported);
+                }
+                skip_bits(br, count * 8 - 4)?;
+            }
         }
         ElementId::End => {}
     }

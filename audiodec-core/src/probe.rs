@@ -3,6 +3,7 @@
 //! 只认特征码，只读不推进（`peek`），失败后源位置必须与进入时一致。
 //! 探测层不解析格式细节，只回答"是什么格式"。
 
+use alloc::sync::Arc;
 use alloc::vec;
 
 use crate::decoders::aac::adts::{
@@ -10,8 +11,9 @@ use crate::decoders::aac::adts::{
 };
 use crate::decoders::aac::latm;
 use crate::decoders::mp3::{id3v2_len, parse_header, ID3_MAX_TAG};
+use crate::decoders::mp4::{self, Mp4Codec};
 use crate::error::DecodeError;
-use crate::source::{AudioSource, SeekFrom};
+use crate::source::{AudioSource, BytesSource, SeekFrom};
 
 /// 支持的格式（4 种编解码 + 1 种容器映射）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,12 @@ pub enum Format {
     Aac,
     /// Ogg 容器里的 FLAC 映射（09 C-49）；编解码仍是 FLAC。
     OggFlac,
+    /// MP4 容器里的 AAC-LC（09 C-50）；编解码仍是 AAC。
+    ///
+    /// 追加在枚举末尾（09 C-50 第 1 项）：不插入，避免既有序号漂移。
+    Mp4,
+    /// MP4 容器里的 ALAC（09 C-50）；ALAC 是独立编解码，与 [`Format::Mp4`] 分流。
+    Alac,
 }
 
 impl Format {
@@ -37,6 +45,8 @@ impl Format {
             Self::Mp3 => "MP3",
             Self::Aac => "AAC",
             Self::OggFlac => "OGGFLAC",
+            Self::Mp4 => "MP4",
+            Self::Alac => "ALAC",
         }
     }
 }
@@ -73,6 +83,8 @@ pub fn probe(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
         }
         b"fLaC" => Ok(Format::Flac),
         b"OggS" => probe_ogg_flac(src),
+        // MP4：4 字节盒长后面紧跟 `ftyp`（09 C-50 第 9 项）。
+        _ if head.get(4..8) == Some(b"ftyp".as_slice()) => probe_mp4(src),
         _ => {
             let head = head.get(..n).ok_or(DecodeError::Internal)?;
             match probe_mpeg_audio(src, head) {
@@ -108,6 +120,70 @@ fn probe_ogg_flac(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
         Ok(Format::OggFlac)
     } else {
         Err(DecodeError::Unsupported)
+    }
+}
+
+/// MP4 判据（09 C-50 第 9 项）：`ftyp` 盒头 + major brand 白名单，再走到
+/// `moov/stsd` 看编解码（`mp4a` → [`Format::Mp4`]、`alac` → [`Format::Alac`]）。
+///
+/// 可 seek 的源按盒头跳读（跳过 `mdat` 内容，不读样本），走完把位置复原；
+/// 不可 seek 的源只在 8 KB 前瞻窗口内走，窗口外够不着即 `Unsupported`。
+fn probe_mp4(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
+    let codec = if src.is_seekable() {
+        let pos = src.position();
+        let found = mp4::probe_codec(src);
+        src.seek(SeekFrom::Start(pos))
+            .map_err(DecodeError::from_source)?;
+        found?
+    } else {
+        let mut win = vec![0u8; PROBE_WINDOW];
+        let n = src.peek(&mut win).map_err(DecodeError::from_source)?;
+        let head = win.get(..n).ok_or(DecodeError::Internal)?;
+        // 窗口是只读前向视图：必须报不可 seek，否则容器走查会越过 `moov`
+        // 去追窗口外的 `mdat`（he.mp4 实测 InvalidData）。
+        let mut mem = WindowSource {
+            inner: BytesSource::new(Arc::from(head)),
+        };
+        mp4::probe_codec(&mut mem).map_err(|err| match err {
+            // 窗口外够不着 `moov`：容器认得、但这台源上定位不了编解码。
+            DecodeError::InvalidData => DecodeError::Unsupported,
+            other => other,
+        })?
+    };
+    match codec {
+        Mp4Codec::AacLc(_) => Ok(Format::Mp4),
+        Mp4Codec::Alac(_) => Ok(Format::Alac),
+    }
+}
+
+/// 不可 seek 的只读窗口（探测期专用）。
+struct WindowSource {
+    inner: BytesSource,
+}
+
+impl AudioSource for WindowSource {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::error::SourceError> {
+        self.inner.read(buf)
+    }
+
+    fn seek(&mut self, _pos: SeekFrom) -> Result<u64, crate::error::SourceError> {
+        Err(crate::error::SourceError::Unsupported)
+    }
+
+    fn position(&self) -> u64 {
+        self.inner.position()
+    }
+
+    fn len_hint(&self) -> Option<u64> {
+        None
+    }
+
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn peek(&mut self, buf: &mut [u8]) -> Result<usize, crate::error::SourceError> {
+        self.inner.peek(buf)
     }
 }
 

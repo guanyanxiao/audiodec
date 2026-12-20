@@ -13,7 +13,7 @@
 pub mod boxes;
 mod track;
 
-pub use track::{parse, AacLcConfig, AlacConfig, Mp4AudioTrack, Mp4Codec};
+pub use track::{parse, probe_codec, AacLcConfig, AlacConfig, Mp4AudioTrack, Mp4Codec};
 
 use alloc::boxed::Box;
 

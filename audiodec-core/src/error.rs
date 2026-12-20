@@ -58,6 +58,10 @@ pub enum DecodeError {
     HeaderNotFound,
     /// 内部错误或已 poisoned。
     Internal,
+    /// HE-AAC（SBR/PS 扩展）未支持：检测到 `EXT_SBR_DATA`/`EXT_SBR_DATA_CRC`
+    /// 或等价特征（`mdhd.timescale` 为 ASC 采样率两倍的隐式 SBR）即拒，
+    /// 不与普通 `Unsupported` 混用（09 C-51、05 T109）。
+    HeAacUnsupported,
 }
 
 impl From<SourceError> for DecodeError {
@@ -80,6 +84,7 @@ impl DecodeError {
             Self::NotAac => "not_aac",
             Self::HeaderNotFound => "header_not_found",
             Self::Internal => "internal",
+            Self::HeAacUnsupported => "he_aac_unsupported",
         }
     }
 

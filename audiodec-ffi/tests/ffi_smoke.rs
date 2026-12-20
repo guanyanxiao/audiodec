@@ -500,3 +500,18 @@ fn open_mp3_memory_and_read() {
     assert_eq!(audio_decoder_close(ctx), OK);
     audio_decoder_free(ctx);
 }
+
+#[test]
+fn mp4_he_aac_open_rejects_with_distinct_reason() {
+    // 09 C-51：HE-AAC 必须拒收，且 reason 与一般 format_not_implemented 区分。
+    let bytes: &[u8] = include_bytes!("../../audiodec-core/tests/data/mp4/he.mp4");
+    let ctx = audio_decoder_new();
+    assert_eq!(
+        audio_decoder_open_memory(ctx, bytes.as_ptr(), bytes.len()),
+        UNSUPPORTED
+    );
+    let msg = last_error(ctx);
+    assert!(msg.contains("he_aac_unsupported"), "{msg}");
+    assert!(!msg.contains("format_not_implemented"), "{msg}");
+    audio_decoder_free(ctx);
+}

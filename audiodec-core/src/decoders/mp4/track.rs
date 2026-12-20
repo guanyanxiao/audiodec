@@ -236,6 +236,12 @@ pub fn parse(src: &mut dyn AudioSource) -> Result<Mp4AudioTrack, DecodeError> {
     Mp4AudioTrack::build(raw)
 }
 
+/// 探测用：只走到 `moov/stsd` 拿编解码，不解析样本表。
+pub fn probe_codec(src: &mut dyn AudioSource) -> Result<Mp4Codec, DecodeError> {
+    let raw = walk_file(src, false)?;
+    raw.codec.ok_or(DecodeError::Unsupported)
+}
+
 impl Mp4AudioTrack {
     /// 由原始表构造并校验（`stsz`/`stts`/`stsc` 三方对不上即 `InvalidData`）。
     fn build(raw: RawTrack) -> Result<Self, DecodeError> {
@@ -325,6 +331,11 @@ impl Mp4AudioTrack {
         };
         if raw.timescale == 0 || raw.timescale != sample_rate {
             // 时长单位与采样率不一致时拼接不出整数帧，本轮明确拒绝（09 C-50 实现期收窄）。
+            // 恰为两倍是隐式 SBR 的容器特征（ASC 采样率是核心采样率，时钟按输出采样率走），
+            // 与 HE-AAC 拒收同一口径（09 C-51）。
+            if raw.timescale == sample_rate.saturating_mul(2) {
+                return Err(DecodeError::HeAacUnsupported);
+            }
             return Err(DecodeError::Unsupported);
         }
         let priming = u64::try_from(raw.media_time).unwrap_or(0);
@@ -486,7 +497,11 @@ fn parse_trak(
                     Ok(())
                 }
                 b"minf" => for_each_child(cur, &inner, |cur, minf| match &minf.typ {
-                    b"stbl" => parse_stbl(cur, &minf, raw, want_tables),
+                    // 非音频轨（`odsm` 等）的 `stsd` 不是本库认的编解码，
+                    // 解析它会让整条 `moov` 失败（he.mp4 实测），这里直接跳过。
+                    b"stbl" if raw.handler == Some(*b"soun") => {
+                        parse_stbl(cur, &minf, raw, want_tables)
+                    }
                     _ => cur.skip_body(&minf),
                 }),
                 _ => cur.skip_body(&inner),
@@ -737,8 +752,8 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
         return Err(DecodeError::Unsupported);
     }
     if object_type == 5 || object_type == 29 {
-        // HE-AAC / HE-AACv2：本轮先拒（09 C-51；SBR 单独立项）。
-        return Err(DecodeError::Unsupported);
+        // HE-AAC / HE-AACv2：本轮拒收，错误串与普通不支持区分（09 C-51；SBR 单独立项）。
+        return Err(DecodeError::HeAacUnsupported);
     }
     if object_type != 2 {
         return Err(DecodeError::Unsupported);

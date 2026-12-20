@@ -6,12 +6,19 @@
 use std::sync::Arc;
 
 use audiodec_core::decoders::mp4::{parse, Mp4AacDecoder, Mp4AacSource, Mp4Codec};
-use audiodec_core::{AudioSource, BytesSource, DecodeError, Decoder, SeekFrom, SourceError};
+use audiodec_core::{
+    probe, AudioSource, BytesSource, DecodeError, Decoder, Format, SampleFormat, SeekFrom,
+    SourceError,
+};
 
 /// 取证用的 AAC-LC 样本（ffmpeg 4.4.2，sine 440，44.1k/2ch/2s，128 kbps）。
 const B_M4A: &[u8] = include_bytes!("data/mp4/b.m4a");
 /// 取证用的 ALAC 样本（同源，`-c:a alac`）。
 const A_M4A: &[u8] = include_bytes!("data/mp4/a.m4a");
+/// 24 bit ALAC。
+const C_M4A: &[u8] = include_bytes!("data/mp4/c.m4a");
+/// HE-AAC（隐式 SBR）真实产物。
+const HE_MP4: &[u8] = include_bytes!("data/mp4/he.mp4");
 
 // ---------- MP4 拼装 ----------
 
@@ -580,4 +587,151 @@ fn mp4_aac_decoder_trims_priming_and_counts_frames() {
     assert_eq!(total, 88_200);
     assert_eq!(dec.get_total_frames(), Some(88_200));
     assert_eq!(dec.get_position(), 88_200);
+}
+
+// ---------- 探测层（09 C-50 第 9 项） ----------
+
+/// 不可 seek 的流：`peek` 也不支持，只能靠 8 KB 窗口判据走。
+struct NoSeekNoPeek {
+    inner: BytesSource,
+}
+
+impl AudioSource for NoSeekNoPeek {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+        self.inner.read(buf)
+    }
+
+    fn seek(&mut self, _pos: SeekFrom) -> Result<u64, SourceError> {
+        Err(SourceError::Unsupported)
+    }
+
+    fn position(&self) -> u64 {
+        self.inner.position()
+    }
+
+    fn len_hint(&self) -> Option<u64> {
+        None
+    }
+
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn peek(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+        self.inner.peek(buf)
+    }
+}
+
+#[test]
+fn probe_mp4_distinguishes_aac_and_alac() {
+    let mut a = bytes(A_M4A);
+    assert_eq!(probe(&mut a), Ok(Format::Alac));
+    let mut b = bytes(B_M4A);
+    // 探测可重复调用（不得吃掉源位置导致第二次失败）。
+    assert_eq!(probe(&mut b), Ok(Format::Mp4));
+    assert_eq!(probe(&mut b), Ok(Format::Mp4));
+    let mut c = bytes(C_M4A);
+    assert_eq!(probe(&mut c), Ok(Format::Alac));
+    let mut he = bytes(HE_MP4);
+    // 隐式 SBR 在容器层看不出来：探测仍报 MP4/AAC，拒收发生在 open（09 C-51）。
+    assert_eq!(probe(&mut he), Ok(Format::Mp4));
+}
+
+#[test]
+fn probe_mp4_restores_position() {
+    let mut src = bytes(B_M4A);
+    assert_eq!(probe(&mut src), Ok(Format::Mp4));
+    assert_eq!(src.position(), 0, "探测必须还原源位置");
+    // 从非零位置进入：探测按当前位置判特征码（与其它格式同口径），
+    // 认不出就 Unsupported，且不得推进源。
+    src.seek(SeekFrom::Start(7)).unwrap();
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+    assert_eq!(src.position(), 7);
+}
+
+#[test]
+fn probe_mp4_on_stream_uses_peek_window() {
+    // moov 在前：窗口内可达 → 认出 MP4。
+    let mut stream = NoSeekNoPeek {
+        inner: bytes(HE_MP4),
+    };
+    assert_eq!(probe(&mut stream), Ok(Format::Mp4));
+    assert_eq!(stream.position(), 0, "窗口探测不得推进源");
+
+    // moov 在尾（22 KB 处，超出 8 KB 窗口）→ Unsupported。
+    let mut tail = NoSeekNoPeek {
+        inner: bytes(B_M4A),
+    };
+    assert_eq!(probe(&mut tail), Err(DecodeError::Unsupported));
+}
+
+#[test]
+fn probe_rejects_unknown_brand_and_fragmented() {
+    let mut file = build_mp4(&Spec {
+        sizes: vec![10, 10],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        ..Spec::default()
+    });
+    file[8..12].copy_from_slice(b"3gp5");
+    let mut src = bytes(&file);
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+
+    let mut spec = Spec {
+        sizes: vec![10, 10],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        ..Spec::default()
+    };
+    spec.extra.push(bx(b"moof", &[0u8; 8]));
+    let file = build_mp4(&spec);
+    let mut src = bytes(&file);
+    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+}
+
+#[test]
+fn probe_mp4_open_routes_both_codecs() {
+    // 探测结果 → 对应解码器打开并出一帧 PCM 格式。
+    let mut src = bytes(B_M4A);
+    assert_eq!(probe(&mut src), Ok(Format::Mp4));
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(src)).unwrap();
+    // AAC 走既有 ADTS 路径，沿用该路径的口径：float32。
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    assert_eq!(fmt.sample_format, SampleFormat::Float);
+    assert_eq!((fmt.bits_per_sample, fmt.valid_bits), (32, 32));
+    drop(dec);
+
+    let mut src = bytes(A_M4A);
+    assert_eq!(probe(&mut src), Ok(Format::Alac));
+    let mut dec = audiodec_core::AlacDecoder::new();
+    dec.open(Box::new(src)).unwrap();
+    let fmt = dec.get_pcm_format();
+    assert_eq!(
+        (fmt.sample_rate, fmt.channels, fmt.bits_per_sample),
+        (44_100, 2, 16)
+    );
+    assert_eq!(fmt.sample_format, SampleFormat::Int);
+
+    // 24 bit ALAC 走同一解码器，只是位深不同。
+    let mut dec = audiodec_core::AlacDecoder::new();
+    dec.open(Box::new(bytes(C_M4A))).unwrap();
+    let fmt = dec.get_pcm_format();
+    assert_eq!(
+        (fmt.sample_rate, fmt.channels, fmt.bits_per_sample),
+        (44_100, 2, 24)
+    );
+}
+
+#[test]
+fn he_mp4_is_rejected_as_he_aac() {
+    // 隐式 SBR（ASC 报 22,050 Hz、`mdhd.timescale` = 44,100）在探测层仍是 MP4，
+    // 但 open 必须明确拒收，错误串与"一般 AAC 不支持"区分（09 C-51、05 T109）。
+    let mut src = bytes(HE_MP4);
+    assert_eq!(probe(&mut src), Ok(Format::Mp4));
+    let mut dec = Mp4AacDecoder::new();
+    let err = dec.open(Box::new(src)).unwrap_err();
+    assert_eq!(err, DecodeError::HeAacUnsupported);
+    assert_eq!(err.as_str(), "he_aac_unsupported");
 }

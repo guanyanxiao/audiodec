@@ -20,8 +20,9 @@ use std::ptr;
 use std::sync::Arc;
 
 use audiodec_core::{
-    probe, AacDecoder, AudioSource, BytesSource, DecodeError, Decoder, DecoderState, FlacDecoder,
-    Format, Mp3Decoder, OggFlacDecoder, SourceError, StreamSource, WavDecoder,
+    probe, AacDecoder, AlacDecoder, AudioSource, BytesSource, DecodeError, Decoder, DecoderState,
+    FlacDecoder, Format, Mp3Decoder, Mp4AacDecoder, OggFlacDecoder, SourceError, StreamSource,
+    WavDecoder,
 };
 use audiodec_io::FileSource;
 
@@ -158,6 +159,26 @@ impl AudioDecoderContext {
             }
             Format::Mp3 => {
                 let mut decoder = Mp3Decoder::new();
+                match decoder.open(Box::new(src)) {
+                    Ok(()) => {
+                        self.decoder = Box::new(decoder);
+                        OK
+                    }
+                    Err(err) => self.fail(err, "open"),
+                }
+            }
+            Format::Mp4 => {
+                let mut decoder = Mp4AacDecoder::new();
+                match decoder.open(Box::new(src)) {
+                    Ok(()) => {
+                        self.decoder = Box::new(decoder);
+                        OK
+                    }
+                    Err(err) => self.fail(err, "open"),
+                }
+            }
+            Format::Alac => {
+                let mut decoder = AlacDecoder::new();
                 match decoder.open(Box::new(src)) {
                     Ok(()) => {
                         self.decoder = Box::new(decoder);
