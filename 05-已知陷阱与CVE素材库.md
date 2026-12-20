@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.40
+**版本**：v1.41
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.41 | 2026-12-20 | 第十编（新增 T115）；T112 收窄 | T115：`mdhd.timescale == 2 ×` ASC 采样率单独即拒会假阳性（合法 AAC-LC 22,050 + timescale 44,100），待 C-51 v2 签字后改「不单独拒、须带内或首帧预扫佐证」；T112 下加收窄句 | 项目所有者 2026-12-20 回执；`decoders/mp4/track.rs` 读码；09 C-51 草案 v2 |
 | v1.40 | 2026-12-20 | 第十编 T114（覆盖面补强） | T114 补：5 个 fuzz target 全有 `classified()` 白名单（含不在 CI four-smoke 内的 `mp3_decode`）；检测手段补齐 flac/wav/mp3 三条 `-runs=500` 实测（555 次/8 s、500 次/0 s、567 次/3 s）；写明 09 C-50 门禁补记为裁定落点、互引编号 | 项目所有者 2026-12-20「T114 补强」要求；本地实测 `CARGO_NET_OFFLINE=true cargo +nightly fuzz run` |
 | v1.39 | 2026-12-20 | 第十编（新增 T114） | T114：`fuzz/` 脱离 workspace，`--all-targets` 不覆盖它，本地绿≠CI 绿；判据为"引入枚举/错误变体那一笔必须同时改完所有 `match` 站点（含 fuzz crate）"，检测手段为 `cargo check --manifest-path fuzz/Cargo.toml --offline --bins`（约 7 s）+ 两个 `-runs=500` 短跑（decode_probe 2,933 次/21 s、aac_decode 577 次/19 s） | CI `50635051971`/`50635453782`/`50635481375` 三轮 fuzz-only 红灯；`d27bc19` 修复后 `50636540105` 全绿 |
 | v1.38 | 2026-12-20 | 第十编（新增 T110–T113）；头部版本号由 v1.32 校正为 v1.38 | T110：非音频轨（`odsm`/`mp4s`）的 `stsd` 会让整条 `moov` 失败，且因此让"多 chunk"从未被真实产物验证；T111：探测窗口被包成可 seek 源 → 容器走查追出窗口；T112：`mdhd.timescale` ≠ ASC 采样率时帧数必错，两倍即隐式 SBR；T113：新增 `DecodeError` 变体必须同步 fuzz 分类白名单，否则合法拒绝被当崩溃 | 09 C-50/C-51 实现（`e49f976` 修 T110/T111）；fuzz crash `crash-88f41a67…` 重放与 120 s 零崩溃 |
@@ -960,6 +961,7 @@
 - 现象：MP4 的帧单位是"样本 × 1024 帧"，而 `stts` 的时长单位是 `mdhd.timescale`。两者不一致时（例如隐式 SBR 文件 `timescale=44100`、ASC 采样率 22050），任何"总时长 ÷ 采样率"的换算都会差一倍。
 - 判据：`mdhd.timescale == ASC 采样率` 才继续；不等 → 本轮 `Unsupported`。若恰好是**两倍**，那是隐式 SBR 的容器特征（时钟按输出采样率、ASC 报核心采样率）→ 归 `HeAacUnsupported`（T109 同族），不要当成"容器坏了"。
 - 必守：不要用 `mdhd.duration` 倒推帧数——`stts` 才是权威（`duration` 可能被编辑列表改写）；`elst.media_time` 是 priming 的唯一来源。
+- **收窄（2026-12-20，T115）**：「恰好两倍 → `HeAacUnsupported`」**不得单独据此拒**——须带内 0x0D/0x0E 或 `open` 首帧预扫佐证；AAC-LC 22,050 + `mdhd.timescale` 44,100 是合法文件，单独拒会假阳性（09 C-51 草案 v2 §四 #3）。
 
 ### T113 新增 `DecodeError` 变体必须同步 fuzz 分类白名单 `[V]`
 
@@ -992,3 +994,10 @@
 - 裁定落点：09 C-50「门禁补记」一节（本陷阱为正文，09 为裁定；两者互引，编号 T114 唯一）。
 - 必守：新增 `DecodeError`/`Format` 变体时按 05 T113 的"全局动作"清单走（`as_str`、FFI `map_decode`、examples、benches、fuzz 两个 target 的 `classified()` 与 `match`），并**同一笔完成**；07 6.3 自查清单已列上述两条命令。
 - 证据：CI `50635051971`（第 3 步）、`50635453782`（第 4 步）、`50635481375`（第 5 步）三轮 `failure`，均只红在 fuzz smoke；修复随第 6 步 `d27bc19` 进仓后，`50636540105` 14 个 job 全绿。红灯留史、未 amend。
+
+### T115 `mdhd.timescale == 2 × ASC 采样率` 单独即拒会假阳性（待修，C-51 草案 v2） `[I]`
+
+- 现象：1.2.0 的 `decoders/mp4/track.rs`（`Mp4AudioTrack::parse`）在 `timescale == sample_rate.saturating_mul(2)` 时直接 `HeAacUnsupported`（T112 的写法）。合法的 **AAC-LC 22,050 Hz** 文件若把 `mdhd.timescale` 写成 44,100（timescale 是任意时间单位，不等于采样率合法）会被误判成 HE-AAC 拒收。
+- 证据：读码即得（三分支：`timescale != sample_rate` 且 `== 2×` → `HeAacUnsupported`；其余不等 → `Unsupported`）；`he.mp4`（44,100 / 22,050）是真阳性。实测见 09 C-51 草案 v2 §四 #3。
+- 修改方向（待 C-51 v2 签字）：不单独据此拒；须带内 0x0D/0x0E 或 `open` 首帧预扫佐证；负例用例「AAC-LC 22,050 + timescale 44,100 不得拒」必须进 `tests/mp4.rs`。
+- 必守：容器时钟只做"可疑标记"，不得单独裁定编解码。

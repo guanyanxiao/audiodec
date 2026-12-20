@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-**当前版本：1.2.0**（C-50：MP4 容器里的 AAC-LC + ALAC；C-51 只落 HE-AAC 拒收，SBR/PS 待 1.3.0）。
+**当前版本：1.2.0**（C-50 单独：MP4 容器里的 AAC-LC + ALAC。C-51 归 1.3.0，草案·已签，待实现）。
 
 当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍）→ IMDCT（快速算法，对定义式误差 <2e-4 通过）→ 加窗与重叠相加（TDAC 还原最坏 2.7e-7）→ 整帧组装与 PCM 输出（含强度立体声）：5 份真实样本对拍总 SNR 135.3–136.0 dB、最大绝对差 5.96e-8。CI 双门禁（侧信息快照零容差 + 自建 ffmpeg 参考的 PCM 容差）与 `aac_decode` fuzz target（含单帧 100 ms 挂起检测）已上线；探测 + 全链路 target `decode_probe` 亦已接入（03 第八编 8.1）；ADTS 对前导垃圾按 09 C-30 第 10 项处理（64 KiB 内扫描首个自洽头，跳过量上报）。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
 
