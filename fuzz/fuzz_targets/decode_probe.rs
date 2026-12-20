@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use audiodec_core::{
     probe, AacDecoder, BytesSource, DecodeError, Decoder, FlacDecoder, Format, Mp3Decoder,
-    OggFlacDecoder, WavDecoder,
+    AlacDecoder, Mp4AacDecoder, OggFlacDecoder, WavDecoder,
 };
 use audiodec_fuzz::{call_budget_us, FLOOR_US};
 use libfuzzer_sys::fuzz_target;
@@ -30,6 +30,7 @@ fn classified(err: DecodeError) -> bool {
             | DecodeError::NotOpen
             | DecodeError::NotAac
             | DecodeError::HeaderNotFound
+            | DecodeError::HeAacUnsupported
     )
 }
 
@@ -51,6 +52,8 @@ fuzz_target!(|data: &[u8]| {
         Format::Mp3 => Box::new(Mp3Decoder::new()),
         Format::Aac => Box::new(AacDecoder::new()),
         Format::OggFlac => Box::new(OggFlacDecoder::new()),
+        Format::Mp4 => Box::new(Mp4AacDecoder::new()),
+        Format::Alac => Box::new(AlacDecoder::new()),
     };
     if let Err(err) = dec.open(Box::new(BytesSource::new(Arc::from(data)))) {
         assert!(classified(err), "open 返回未分类错误: {err:?}");

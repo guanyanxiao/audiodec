@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.32
+**版本**：v1.38
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.38 | 2026-12-20 | 第十编（新增 T110–T113）；头部版本号由 v1.32 校正为 v1.38 | T110：非音频轨（`odsm`/`mp4s`）的 `stsd` 会让整条 `moov` 失败，且因此让"多 chunk"从未被真实产物验证；T111：探测窗口被包成可 seek 源 → 容器走查追出窗口；T112：`mdhd.timescale` ≠ ASC 采样率时帧数必错，两倍即隐式 SBR；T113：新增 `DecodeError` 变体必须同步 fuzz 分类白名单，否则合法拒绝被当崩溃 | 09 C-50/C-51 实现（`e49f976` 修 T110/T111）；fuzz crash `crash-88f41a67…` 重放与 120 s 零崩溃 |
 | v1.37 | 2026-12-20 | 第十编（新增 T109） | T109：HE-AAC 的 SBR 藏在 `fill_element` 里，按 LC 解不报错但只出半带宽（本库 442,368 帧@22,050 Hz vs ffmpeg 884,736 帧@44,100 Hz，SNR −2.17 dB）；判据=命中 `EXT_SBR_DATA`/`EXT_SBR_DATA_CRC` 即拒 | 09 C-51 签字；真实产物 `ct_nero-heaac.mp4` 实测 |
 | v1.36 | 2026-12-20 | 第十编（新增 T108） | T108：free-format 帧长可短于帧头，`decode_attempt` 守卫写死 4 导致 `payload_start > len` 落到 Internal；改为按 `header_and_crc()` 判，并修 `mp3scan` 同类越界 | CI fuzz run 50618497406 crash 样本重放；`tests/mp3.rs::free_format_short_frame_len_is_invalid_data` |
 | v1.35 | 2026-12-20 | 第十编（新增 T106/T107） | T106：Ogg-FLAC 四坑（头部包收在页尾、坏页被 T23 重同步吞成"流结束"需毒化、帧跨包判据=包首帧同步、granule 不参与判定）；T107：G4 173.9% 是口径累计而非门禁失败 | `tools/flacref/run_ogg.sh` 三组逐字节对拍；09 C-49 |
@@ -936,3 +937,31 @@
 - 必守：任何"扩展/可选层"（SBR、PS、PCE 里的扩展、MP4 的 `esds` AOT=5/29）在未实现时都必须**显式拒绝**。判定标准只有一条：**同一份文件，本库输出与主流实现（ffmpeg）能不能对上**——对不上而 API 不报错，就是陷阱，不是"部分支持"。
 - 必守：`get_pcm_format()` 的 `sample_rate` 是契约的一部分。给错采样率的后果比报错严重：调用方会按 22.05k 送声卡/做重采样，产出变速音频且无处告警。
 - 关联：`aac/decoder.rs`（`fill_element` 扫描）、`tests/aac.rs`（HE-AAC 拒绝用例）、09 C-51、实测样本 `ct_nero-heaac.mp4`（163,514 B）→ ADTS 162,606 B（首帧 `ff f1 5c 80 3a 5f fc`）。
+
+### T110 非音频轨的 `stsd` 能让整条 `moov` 解析失败 `[V]`
+
+- 现象：`ct_nero-heaac.mp4`（163,514 B）`parse`/`probe` 一律 `Unsupported`，而重头写的探针把同样的 `stsd` 单独解出来却正常——看似"同一源两次探测结果不同"，实为同一条 `moov` 里第二轨是 `odsm`/`mp4s`（MPEG-4 场景描述轨），`stsd` 条目不是 `mp4a`/`alac`。
+- 成因：`parse_trak` 无条件解 `stbl/stsd`，非音频轨的未知条目直接 `Err(Unsupported)`，经 `?` 冒泡成整条 `moov` 失败。更隐蔽的是：`parse_moov` 只在**解析之后**才判 `handler == soun`，错误已经发生。
+- 教训：这条缺陷让"多 chunk / 多 `stsc` 段"在第 1 步**从未被真实产物验证**——只有合成样本在跑。合成样本能证明表结构算得对，不能证明真实文件的盒布局都走通。
+- 处置：`minf` 分支只在 `raw.handler == Some(*b"soun")` 时解 `stbl`，否则 `skip_body`（`stbl` 在 `hdlr` 之后，标准布局成立）；修后 `probe` = `MP4`，`open` 按 T109/C-51 报 `HeAacUnsupported`。
+- 必守：容器走查里凡是"遇到不认识的就报错"的分支，先问一句"这个盒是不是属于另一条轨/另一层"；`trak` 的选择必须在解析**之前**（拿 `hdlr`）而不是之后。
+
+### T111 探测窗口被包成可 seek 源，容器走查会追出窗口 `[V]`
+
+- 现象：不可 seek 源上探测 `he.mp4`（`moov` 在前、`mdat` 在后且被 8 KiB 窗口截断）得到 `Unsupported`，而同一份数据整体探测是 `MP4`。
+- 成因：窗口探测把 8 KiB 装进 `BytesSource` 再跑容器走查——`BytesSource` 报"可 seek"，走查于是不走"拿到 `moov` 就结束"的分支，继续去读 `mdat`，读到截断处 `InvalidData`，被探测层映射成 `Unsupported`。
+- 处置：探测层的窗口包一个 `WindowSource`（`is_seekable() == false`、`seek` 返回 `SourceError::Unsupported`、`len_hint() == None`），走查按不可 seek 口径在 `moov` 处收尾。
+- 必守：任何"窗口/切片/预览"包装都必须**如实**回答 `is_seekable()`；把窗口说成可 seek，等于给下游一个假的"我能定位到窗口外"的授权。
+
+### T112 `mdhd.timescale` 与 ASC 采样率不一致时，帧数一定拼不出来 `[V]`
+
+- 现象：MP4 的帧单位是"样本 × 1024 帧"，而 `stts` 的时长单位是 `mdhd.timescale`。两者不一致时（例如隐式 SBR 文件 `timescale=44100`、ASC 采样率 22050），任何"总时长 ÷ 采样率"的换算都会差一倍。
+- 判据：`mdhd.timescale == ASC 采样率` 才继续；不等 → 本轮 `Unsupported`。若恰好是**两倍**，那是隐式 SBR 的容器特征（时钟按输出采样率、ASC 报核心采样率）→ 归 `HeAacUnsupported`（T109 同族），不要当成"容器坏了"。
+- 必守：不要用 `mdhd.duration` 倒推帧数——`stts` 才是权威（`duration` 可能被编辑列表改写）；`elst.media_time` 是 priming 的唯一来源。
+
+### T113 新增 `DecodeError` 变体必须同步 fuzz 分类白名单 `[V]`
+
+- 现象：加 `HeAacUnsupported` 后，`cargo fuzz run decode_probe` 立刻 dump 崩溃样本（`crash-88f41a67…`，6,942 B），panic 信息是"read_f32 返回未分类错误: HeAacUnsupported"。库本身行为完全正确——崩的是测试脚手架的白名单。
+- 成因：`decode_probe.rs`/`aac_decode.rs` 的 `classified()` 是**枚举白名单**，新变体不在名单里就被当成"未分类错误"panic。fuzz 目标是硬失败语义，这条 panic 与真实崩溃不可区分。
+- 处置：两个 target 的 `classified()` 同步加 `HeAacUnsupported`；重放该样本通过，随后 120 s / 26,509 次运行零崩溃。
+- 必守：`DecodeError` 加变体是一次**全局动作**——`as_str`、FFI `map_decode`、fuzz `classified`、`examples` 的分派、`bench` 的 `match Format` 都要一起看；漏掉任何一处都会在 CI 或 fuzz 里以"假崩溃"的形式出现。
