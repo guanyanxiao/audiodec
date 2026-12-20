@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.39
+**版本**：v1.40
 **生效日期**：2026-12-17
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -829,6 +829,7 @@
 | v1.17 | 2026-12-17 | 第十编（T87 结案 + 新增 T88） | T87 由「待裁定」结案为裁定 B（64 KiB 扫描 + 两帧/帧长自洽 + 跳过量上报 + 错误拆分）；新增 T88 登记与参考的已知差异及其依据、风险与缓解 | 09 C-30 第 10 项、09 C-33；n7.1 实测 45/44 帧对照 |
 | v1.22 | 2026-12-17 | 第十编（新增 T94） | T94：AAC `seek` 落点帧缺前置 IMDCT 重叠（跳帧只消费字节），改为落点前预解前置帧；记录 PNS 噪声带落点帧的 ≤3e-6 残差口径 | 5 份真实样本 × 4 落点逐位对拍；`decoder_seek_is_exact_on_every_real_sample` |
 | v1.23 | 2026-12-17 | 第十编（新增 T95） | T95：MP3 首帧索引探测偏 4 字节致 `total_frames` 对真实文件恒 `None`；改为缓冲含帧头的完整一帧，Xing/VBRI 恢复 | 5 份真实种子 `mp3scan` 与 `Mp3Decoder::get_total_frames()` 对照 |
+| v1.40 | 2026-12-20 | 第十编 T114（覆盖面补强） | T114 补：5 个 fuzz target 全有 `classified()` 白名单（含不在 CI four-smoke 内的 `mp3_decode`）；检测手段补齐 flac/wav/mp3 三条 `-runs=500` 实测（555 次/8 s、500 次/0 s、567 次/3 s）；写明 09 C-50 门禁补记为裁定落点、互引编号 | 项目所有者 2026-12-20「T114 补强」要求；本地实测 `CARGO_NET_OFFLINE=true cargo +nightly fuzz run` |
 | v1.39 | 2026-12-20 | 第十编（新增 T114） | T114：`fuzz/` 脱离 workspace，`--all-targets` 不覆盖它，本地绿≠CI 绿；判据为"引入枚举/错误变体那一笔必须同时改完所有 `match` 站点（含 fuzz crate）"，检测手段为 `cargo check --manifest-path fuzz/Cargo.toml --offline --bins`（约 7 s）+ 两个 `-runs=500` 短跑（decode_probe 2,933 次/21 s、aac_decode 577 次/19 s） | CI `50635051971`/`50635453782`/`50635481375` 三轮 fuzz-only 红灯；`d27bc19` 修复后 `50636540105` 全绿 |
 | v1.38 | 2026-12-20 | 第十编（新增 T110–T113）；头部版本号由 v1.32 校正为 v1.38 | T110：非音频轨（`odsm`/`mp4s`）的 `stsd` 会让整条 `moov` 失败，且因此让"多 chunk"从未被真实产物验证；T111：探测窗口被包成可 seek 源 → 容器走查追出窗口；T112：`mdhd.timescale` ≠ ASC 采样率时帧数必错，两倍即隐式 SBR；T113：新增 `DecodeError` 变体必须同步 fuzz 分类白名单，否则合法拒绝被当崩溃 | 09 C-50/C-51 实现（`e49f976` 修 T110/T111）；fuzz crash `crash-88f41a67…` 重放与 120 s 零崩溃 |
 | v1.37 | 2026-12-20 | 第十编（新增 T109） | T109：HE-AAC 的 SBR 藏在 `fill_element` 里，按 LC 解不报错但只出半带宽（本库 442,368 帧@22,050 Hz vs ffmpeg 884,736 帧@44,100 Hz，SNR −2.17 dB）；判据=命中 `EXT_SBR_DATA`/`EXT_SBR_DATA_CRC` 即拒 | 09 C-51 签字；真实产物 `ct_nero-heaac.mp4` 实测 |
@@ -974,9 +975,20 @@
   - `fuzz smoke (aac_decode)`：`panicked at fuzz_targets/aac_decode.rs:69: decode_block 返回未分类错误: HeAacUnsupported`。
 - 成因：`fuzz/` 是**独立 crate**（`Cargo.toml` 注释：cargo-fuzz 目标必须脱离 workspace，依赖 libfuzzer-sys 的 nightly 工具链），`members` 只有 core/io/ffi/cli/xtask。因此 `cargo clippy --workspace --all-targets` **根本不编译 fuzz 目标**——本地绿与 CI 绿之间有一个结构性缺口。
 - 判据（事前约束，硬）：**引入枚举变体或错误变体的那一笔，必须同时改完所有 `match` 站点，包括脱离 workspace 的 fuzz crate**；不得把 fuzz 分支的补齐留到"门禁那一笔"。CI 已挂四个 fuzz smoke（3 分钟档），但那是在推送后才发现，返工代价是三轮红灯。
+- 覆盖面（已核）：`fuzz/fuzz_targets/` 下 **5 个 target 全都有 `classified()` 白名单**——`aac_decode`、`decode_probe`、`flac_decode`、`wav_decode`、`mp3_decode`，同一风险齐全；其中 `mp3_decode` **不在 CI 的四个 fuzz smoke 里**（CI 只跑 flac/aac/wav/decode_probe），本地短跑是它唯一的自动防线。
 - 检测手段（未做到时）：
-  1. `cargo check --manifest-path fuzz/Cargo.toml --offline --bins`——编译期，挡 `match` 不穷尽与签名漂移（离线，约 7 s）；
-  2. `cargo fuzz run decode_probe -- -runs=500` 与 `cargo fuzz run aac_decode -- -runs=500`——运行期，挡"合法拒绝被当崩溃"（实测 decode_probe 21 s 执行 / 约 28 s 墙钟、2,933 次；aac_decode 19 s / 约 26 s、577 次；`-runs` 是最小值，种子语料会先各跑一遍）；
+  1. `cargo check --manifest-path fuzz/Cargo.toml --offline --bins`——编译期，一次覆盖全部 5 个 target，挡 `match` 不穷尽与签名漂移（离线，约 7 s）；
+  2. 运行期短跑，统一 `-runs=500`（`-runs` 是最小值，种子语料会先各跑一遍），实测：
+
+     | target | 实际执行次数 | 执行耗时 | 墙钟（含编译） |
+     | --- | --- | --- | --- |
+     | `decode_probe` | 2,933 | 21 s | 约 28 s |
+     | `aac_decode` | 577 | 19 s | 约 26 s |
+     | `flac_decode` | 555 | 8 s | 16 s |
+     | `mp3_decode` | 567 | 3 s | 10 s |
+     | `wav_decode` | 500 | 0 s | 6 s |
+
   3. 离线用短跑须先 `export CARGO_NET_OFFLINE=true`（`--offline` 不能直接传给 `cargo fuzz run`）。
+- 裁定落点：09 C-50「门禁补记」一节（本陷阱为正文，09 为裁定；两者互引，编号 T114 唯一）。
 - 必守：新增 `DecodeError`/`Format` 变体时按 05 T113 的"全局动作"清单走（`as_str`、FFI `map_decode`、examples、benches、fuzz 两个 target 的 `classified()` 与 `match`），并**同一笔完成**；07 6.3 自查清单已列上述两条命令。
 - 证据：CI `50635051971`（第 3 步）、`50635453782`（第 4 步）、`50635481375`（第 5 步）三轮 `failure`，均只红在 fuzz smoke；修复随第 6 步 `d27bc19` 进仓后，`50636540105` 14 个 job 全绿。红灯留史、未 amend。

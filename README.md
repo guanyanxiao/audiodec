@@ -66,6 +66,9 @@ cargo check --manifest-path fuzz/Cargo.toml --offline --bins
 # 运行期短跑：挡「合法拒绝被当崩溃」（离线需先 export CARGO_NET_OFFLINE=true）
 cargo fuzz run decode_probe -- -runs=500
 cargo fuzz run aac_decode -- -runs=500
+cargo fuzz run flac_decode -- -runs=500
+cargo fuzz run mp3_decode -- -runs=500   # 不在 CI 四个 smoke 内，本地是唯一防线
+cargo fuzz run wav_decode -- -runs=500
 ```
 
 ## 法律声明
