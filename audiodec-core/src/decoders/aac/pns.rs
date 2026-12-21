@@ -98,6 +98,9 @@ pub fn substitute(
 /// 所以这里用整数平方根 + 最近舍入自己算（不是近似的牛顿迭代），
 /// 结论见 05 T71：与 `sqrtf` 在全部可测输入上逐位相同。
 pub(super) fn sqrt_f32(x: f32) -> f32 {
+    if x == 0.0 {
+        return 0.0;
+    }
     let bits = x.to_bits();
     let mut exp = ((bits >> 23) & 0xFF) as i32;
     let mut mant = bits & 0x7F_FFFF;
@@ -171,5 +174,17 @@ fn fill_band(band: &mut [f32], gain: f32, state: &mut PnsState) {
         for slot in band.iter_mut() {
             *slot *= scale;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sqrt_f32;
+
+    #[test]
+    fn sqrt_zero_returns_zero() {
+        // T117 根因回归：0 不能走入次正规数分支产出非零次正规值，
+        // 否则 SBR 的 `s_m != 0` 会误判为有正弦分量并跳过噪声底。
+        assert_eq!(sqrt_f32(0.0).to_bits(), 0);
     }
 }
