@@ -958,10 +958,9 @@ fn asc_explicit_aot29_with_nested_non_lc_is_rejected() {
     };
     let data = build_mp4(&spec);
     let mut dec = Mp4AacDecoder::new();
-    assert_eq!(
-        dec.open(Box::new(bytes(&data))).unwrap_err(),
-        DecodeError::AacProfileUnsupported
-    );
+    let err = dec.open(Box::new(bytes(&data))).unwrap_err();
+    assert_eq!(err, DecodeError::AacProfileUnsupported);
+    assert_eq!(err.as_str(), "aac_profile_unsupported");
 }
 
 #[test]

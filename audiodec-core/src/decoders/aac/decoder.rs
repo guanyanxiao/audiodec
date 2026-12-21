@@ -325,8 +325,9 @@ impl AacDecoder {
         if info.samples > 0 {
             self.nominal_samples = info.samples;
             if info.samples == SBR_FRAME_SAMPLES && !self.sbr_rate_applied {
-                self.fmt.sample_rate = self.fmt.sample_rate.saturating_mul(2);
-                self.sbr_rate_applied = true;
+                // 首帧预扫/显式配置都未确认 SBR，解码中途才出现 SBR：按格式跳变拒绝，
+                // 不再静默把采样率翻倍（09 C-51 #6 / C-54）。
+                return Err(DecodeError::HeAacPsUnsupported);
             }
         }
         self.consume(frame.total_len);
@@ -795,6 +796,72 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/aac/aac_22050_1_64k.aac"
     ));
+
+    #[test]
+    #[allow(clippy::panic)] // 测试夹具失败时直接 panic 报出原因
+    fn late_sbr_without_prescan_is_rejected_as_format_change() {
+        const HE_MP4: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/mp4/he.mp4"
+        ));
+        let mut src = BytesSource::new(HE_MP4.to_vec().into());
+        let track = match crate::decoders::mp4::parse(&mut src) {
+            Ok(track) => track,
+            Err(e) => panic!("he.mp4 parse: {e:?}"),
+        };
+        let loc = match track.sample_loc(0) {
+            Some(loc) => loc,
+            None => panic!("sample 0"),
+        };
+        let start = usize::try_from(loc.phys).unwrap_or(usize::MAX);
+        let end = start.saturating_add(loc.size as usize);
+        let Some(payload) = HE_MP4.get(start..end) else {
+            panic!("sample 0 range");
+        };
+        let Some(total) = 7usize.checked_add(payload.len()) else {
+            panic!("frame length overflow");
+        };
+        let mut dec = AacDecoder::new();
+        dec.state = DecoderState::Opened;
+        dec.container = Container::Adts;
+        dec.fmt = PcmFormat {
+            sample_rate: 22_050,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits: 32,
+            sample_format: SampleFormat::Float,
+            channel_mask: None,
+        };
+        dec.dec = Some(FrameDecoder::new(7));
+        // 手工 ADTS 头（无 CRC，13 位帧长），模拟首帧预扫未确认 SBR 的路径。
+        let l = total as u16;
+        let h = [
+            0xFF,
+            0xF1,
+            0x4C,
+            0x80 | ((l >> 11) as u8 & 0x03),
+            ((l >> 3) & 0xFF) as u8,
+            ((l & 0x07) as u8) << 5 | 0x1F,
+            0xFC,
+        ];
+        let Some(dst) = dec.buf.get_mut(..total) else {
+            panic!("buffer range");
+        };
+        let (hdr, body) = dst.split_at_mut(7);
+        hdr.copy_from_slice(&h);
+        body.copy_from_slice(payload);
+        dec.filled = total;
+        dec.eof = true;
+        let frame = Frame {
+            total_len: total,
+            payload_bit: 56,
+            payload_len: payload.len(),
+        };
+        assert_eq!(
+            dec.decode_current(frame),
+            Err(DecodeError::HeAacPsUnsupported)
+        );
+    }
 
     #[test]
     fn restart_clears_sbr_rate_state() {

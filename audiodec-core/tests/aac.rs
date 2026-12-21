@@ -1950,6 +1950,8 @@ fn read_f32_exact(dec: &mut impl Decoder, frames: usize, channels: usize) -> Vec
 fn latm_he_aac_aot5_explicit_decodes_like_mp4() {
     let frames = he_mp4_raw_frames(32);
     let latm = raw_frames_to_latm(&frames, 5, 7, 2, 4, 20);
+    let mut src = BytesSource::new(std::sync::Arc::from(latm.clone()));
+    assert_eq!(probe(&mut src).expect("probe"), Format::Aac);
     let mut dec = open_aac(&latm);
     let fmt = dec.get_pcm_format();
     assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
@@ -2004,6 +2006,8 @@ fn latm_explicit_aot29_sets_ps_output_format_at_open() {
 fn latm_he_aac_backward_seek_keeps_format_and_samples() {
     let frames = he_mp4_raw_frames(32);
     let latm = raw_frames_to_latm(&frames, 5, 7, 2, 4, 20);
+    let mut src = BytesSource::new(std::sync::Arc::from(latm.clone()));
+    assert_eq!(probe(&mut src).expect("probe"), Format::Aac);
     let mut dec = open_aac(&latm);
     let seq = read_f32_exact(&mut dec, 4096, 2);
     assert_eq!(dec.seek(100).expect("backward seek"), 100);
@@ -2035,4 +2039,57 @@ fn latm_explicit_he_aac_nested_non_lc_is_profile_unsupported() {
         .open(Box::new(BytesSource::new(std::sync::Arc::from(stream))))
         .err();
     assert_eq!(err, Some(DecodeError::AacProfileUnsupported));
+    assert_eq!(
+        err.expect("err").as_str(),
+        "aac_profile_unsupported",
+        "FFI reason_code 不得被上层吞掉"
+    );
+}
+
+#[test]
+fn latm_zero_signaling_sbr_backward_seek_keeps_doubled_rate() {
+    // 零信令 LATM（配置 LC 22,050 Hz / 2ch，首帧带内 SBR）：回退 seek 触发 restart，
+    // 预扫必须重新把输出规格定为 44,100 Hz / 2ch，样点与顺序解码一致。
+    let frames = he_mp4_raw_frames(32);
+    let latm = raw_frames_to_latm(&frames, 2, 7, 2, 4, 20);
+    let mut dec = open_aac(&latm);
+    assert_eq!(dec.get_pcm_format().sample_rate, 44_100);
+    let seq = read_f32_exact(&mut dec, 4096, 2);
+    assert_eq!(dec.seek(100).expect("backward seek"), 100);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    let after = read_f32_exact(&mut dec, 1000, 2);
+    let max_diff = after
+        .iter()
+        .zip(&seq[100 * 2..1100 * 2])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-5, "零信令回退 seek 后不一致: {max_diff}");
+}
+
+#[test]
+fn latm_explicit_he_aac_config_drift_mid_stream_rejected() {
+    // 首帧显式 AOT=5，后续帧换回 AOT=2（即使核心采样率/声道相同）：
+    // SMC 比较必须包含新增的 sbr/ps 信令位，中途换配置明确 Unsupported。
+    let frames = he_mp4_raw_frames(8);
+    let mut stream = Vec::new();
+    for (n, payload) in frames.iter().enumerate() {
+        let mut w = BitWriter::new();
+        if n == 0 {
+            put_config_aot(&mut w, 5, 7, 2, 4, 2);
+        } else {
+            put_config_aot(&mut w, 2, 7, 2, 4, 2);
+        }
+        put_payload_len(&mut w, payload.len());
+        put_bytes_unaligned(&mut w, payload);
+        let body = w.finish();
+        stream.push(0x56);
+        stream.push(0xE0 | ((body.len() >> 8) as u8 & 0x1F));
+        stream.push((body.len() & 0xFF) as u8);
+        stream.extend_from_slice(&body);
+    }
+    let mut dec = open_aac(&stream);
+    let (got, err) = read_all_f32(&mut dec);
+    assert!(!got.is_empty(), "换配置前的首帧照常交付");
+    assert_eq!(err, Some(DecodeError::Unsupported));
 }
