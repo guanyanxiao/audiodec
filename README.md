@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-**当前版本：1.4.0**（已发布：C-51——**HE-AAC v2（PS）解码**落地，File1–4 各 44.1k/2ch/346,112 帧，对拍 n7.1 `maxabs` 2.1e-7–2.4e-7、PS 相关度与参考完全一致，CI `ps-gate-v4`；HE-AAC v1 SBR + 三档 reason_code + C-52 v3 ID3-AAC 探测保持）。he.mp4 对拍 n7.1 主基线整体 SNR **131.38 dB**、分带 A/B/C 118.78/112.15/93.64 dB（CI `sbr-gate-v4`）。
+**当前版本：1.4.1**（修复：HE-AAC 流 seek 回退触发 `restart()` 后采样率不再翻倍；1.4.0 已发布：C-51——**HE-AAC v2（PS）解码**落地，File1–4 各 44.1k/2ch/346,112 帧，对拍 n7.1 `maxabs` 2.1e-7–2.4e-7、PS 相关度与参考完全一致，CI `ps-gate-v4`；HE-AAC v1 SBR + 三档 reason_code + C-52 v3 ID3-AAC 探测保持）。he.mp4 对拍 n7.1 主基线整体 SNR **131.38 dB**、分带 A/B/C 118.78/112.15/93.64 dB（CI `sbr-gate-v4`）。
 
 当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍）→ IMDCT（快速算法，对定义式误差 <2e-4 通过）→ 加窗与重叠相加（TDAC 还原最坏 2.7e-7）→ 整帧组装与 PCM 输出（含强度立体声）：5 份真实样本对拍总 SNR 135.3–136.0 dB、最大绝对差 5.96e-8。CI 双门禁（侧信息快照零容差 + 自建 ffmpeg 参考的 PCM 容差）与 `aac_decode` fuzz target（含单帧 100 ms 挂起检测）已上线；探测 + 全链路 target `decode_probe` 亦已接入（03 第八编 8.1）；ADTS 对前导垃圾按 09 C-30 第 10 项处理（64 KiB 内扫描首个自洽头，跳过量上报）。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
 
