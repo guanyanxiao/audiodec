@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-**当前版本：1.2.0**（已发布，C-50 单独：MP4 容器里的 AAC-LC + ALAC）。**1.3.0 开发中**：C-51 SBR 解码已实现（he.mp4 实测可用，精度未达 ≥110 dB 门禁，见 T117），HE-AAC v2（PS）仍拒收；三档 reason_code 待拆。
+**当前版本：1.2.0**（已发布，C-50 单独：MP4 容器里的 AAC-LC + ALAC）。**1.3.0 开发中**：C-51 SBR 解码已实现（he.mp4 对拍整体 SNR 131.33 dB，原 ≥110 dB 草案线通过；门禁 v4 分带阈值/逐样本黄金待落地，见 T117），HE-AAC v2（PS）仍拒收；三档 reason_code 待拆。
 
 当前状态：**M2 代码与对拍完成（2026-12-16），tag `v0.2.0-flac` 未打**——M2 出口要求 24 CPU 小时 FLAC fuzz，当前 100829s（已超出口线，见 `fuzz/fuzz_budget.tsv`）。M3.5 AAC-LC 已打通位读取 → `ics_info` → 分区/比例因子 → 频谱 Huffman → 反量化 → M/S → PNS → 脉冲 → TNS 解析与应用（真实样本逐阶段对拍）→ IMDCT（快速算法，对定义式误差 <2e-4 通过）→ 加窗与重叠相加（TDAC 还原最坏 2.7e-7）→ 整帧组装与 PCM 输出（含强度立体声）：5 份真实样本对拍总 SNR 135.3–136.0 dB、最大绝对差 5.96e-8。CI 双门禁（侧信息快照零容差 + 自建 ffmpeg 参考的 PCM 容差）与 `aac_decode` fuzz target（含单帧 100 ms 挂起检测）已上线；探测 + 全链路 target `decode_probe` 亦已接入（03 第八编 8.1）；ADTS 对前导垃圾按 09 C-30 第 10 项处理（64 KiB 内扫描首个自洽头，跳过量上报）。M1 骨架（tag `v0.1.0-skeleton`）包含：L1 数据源（内存/文件/流）、L2 块缓冲、L5 格式探测、L3 WAV 解码（PCM 8/16/24/32、float 32/64、EXTENSIBLE）、L6 C ABI 16 入口 + 手写头文件。M2 在其上补齐 **FLAC 完整解码**（RFC 9639：STREAMINFO / SEEKTABLE / PADDING / 其余元数据跳过；CONSTANT / VERBATIM / FIXED 0-4 / LPC 1-32；Rice 分区残差；左/侧、右/侧、中/侧声道还原；帧头 CRC-8 与帧尾 CRC-16 校验），并用参考实现逐字节对拍。
 
@@ -20,7 +20,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 | WAV | RIFF/WAVE，PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE；RIFX 大端；RF64/BW64；ALaw/µLaw | 完整 | ADPCM、MP3-in-WAV、RIFX 下的 EXTENSIBLE |
 | FLAC | 原生 FLAC（RFC 9639）+ **Ogg-FLAC**（Ogg 页层 + RFC 5334 映射，C-49） | 完整 | Ogg-Vorbis/Opus、bps > 32、Ogg-FLAC 的帧跨包/多流续接（C-49） |
 | MP3 | MPEG-1/2/2.5 **Layer III** | 解码完整（bit-exact 对拍）+ 统一入口/FFI 已接 + **采样精确 `seek`**（位储器预热）+ **坏帧重同步**（≤64 KiB 内重找同步字）+ Xing/Info/**VBRI** 索引帧整帧跳过 + **free-format**（帧长按同步字间距探测，C-47） | Layer I/II；无 Xing/VBRI 时不给时长 |
-| AAC | ADTS / **LATM·LOAS** / **MP4 里的 AAC-LC** / **LC profile**（ADIF 不支持，见 09 C-40） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ LOAS 切帧（`StreamMuxConfig` 单节目单层 CBR，payload 按位重对齐，C-48）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **MP4 抽样本补 ADTS 头零复制复用**（`stsc` 多段/多 chunk/`co64`/`elst` priming 裁剪，C-50；对拍 SNR 136.12 dB）+ 探测层与统一入口已接 + **HE-AAC v1（SBR）解码**（1.3.0 开发中，he.mp4 44.1k/2ch、879,866 帧；精度未达标 T117） | HE-AAC v2（PS，仍拒收 `HeAacUnsupported`）、fragmented MP4、多节目/多层/CRC 的 LATM；单帧流与 ADIF 探测不出；SBR 数值精度未达原 ≥110 dB 门禁（T117） |
+| AAC | ADTS / **LATM·LOAS** / **MP4 里的 AAC-LC** / **LC profile**（ADIF 不支持，见 09 C-40） | ADTS 切帧（前导垃圾跳过 + 跳过量上报）+ LOAS 切帧（`StreamMuxConfig` 单节目单层 CBR，payload 按位重对齐，C-48）+ **LC 整帧解码**（对拍 SNR 135 dB+，CI 双门禁 + fuzz 已接）+ **MP4 抽样本补 ADTS 头零复制复用**（`stsc` 多段/多 chunk/`co64`/`elst` priming 裁剪，C-50；对拍 SNR 136.12 dB）+ 探测层与统一入口已接 + **HE-AAC v1（SBR）解码**（1.3.0 开发中，he.mp4 44.1k/2ch、879,866 帧；对拍整体 SNR 131.33 dB，门禁 v4 分带/黄金待落地 T117） | HE-AAC v2（PS，仍拒收 `HeAacUnsupported`）、fragmented MP4、多节目/多层/CRC 的 LATM；单帧流与 ADIF 探测不出；SBR 门禁 v4 分带阈值/逐样本黄金尚未落地（T117；整体 SNR 131.33 dB 已过原 ≥110 dB 草案线） |
 | ALAC | **MP4 里的 ALAC**（16/24 bit、1–2 声道，C-50） | 完整：24 B cookie → rice 自适应 + LPC + 立体声去相关；与 ffmpeg 解码**逐字节相同**（16 bit 352,800 B / 24 bit 66,150 B） | CAF 里的 ALAC、20/32 bit、>2 声道 |
 
 ## 已知限制（必须提前知道）
@@ -32,7 +32,7 @@ FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **MP3 的 `seek` 代价与文件大小成正比**：每次远距离 seek 都会从文件头扫一遍帧头（只读帧头与侧信息，不解码），不建内存索引；不可 seek 的流只能前向 seek，回退返回 `UNSUPPORTED`。
 - **AAC 已进统一入口，限制如下**：`probe()` 按 09 C-30 第 7 项用「合法 ADTS 头 + 按其帧长定位到的第二帧头也合法」判定，因此**单帧流和超过 8185 字节的单帧探测不出**，ADIF 明确不支持（09 C-40：无可核定证据，`ADIF` 开头一律 `UNSUPPORTED`）。`AacDecoder` 已实现 `Decoder`：只解 LC（Main/SSR/LTP、SBR/PS 一律 `UNSUPPORTED`），只收单/双声道与单块帧（`raw_blocks != 0` 拒绝），ADTS 无索引故 `total_frames` 恒 `None`，尾帧不足一整帧按流结束（截断录音可播）。`seek` 帧对齐且精确：落点前先解前置帧补 IMDCT 重叠，落点帧与顺序解码逐位相同；带 PNS 噪声带的落点帧因噪声种子起点不同有 ≤1e-5 残差，之后各帧恢复逐位相同。非可 seek 源只能前向 seek。
 - **MP4 容器（C-50）的限制**：只认 `moov/stsd` 单条目为 `mp4a`（AAC-LC）或 `alac`（ALAC）的音轨，`ftyp` 品牌走白名单；`stsc` 多段、多 chunk、`co64`、`stsz` 变长/定长都支持，`stsz`/`stts`/`stsc` 三方不一致 → `INVALID_DATA`。`elst.media_time` 是 priming 的唯一来源（只取首项，负数=空编辑按 0），**必须裁**否则与其它播放器差一帧。`mdhd.timescale` 必须等于 ASC 采样率（拼不出整数帧就拒；恰为两倍按隐式 SBR 报 `HeAacUnsupported`）。fragmented MP4（`moof`/`mvex`/`styp`）与非 seek 源且 `moov` 在 `mdat` 之后一律 `UNSUPPORTED`；探测只在 8 KiB 窗口内够得着 `moov` 时给出 `MP4`/`ALAC`。MP4 里的 AAC 只认 AOT=2（AOT=5/29 报 `HeAacUnsupported`），ALAC 只认 16/24 bit、1–2 声道，CAF 里的 ALAC 不做。
-- **HE-AAC 现状**（C-51、05 T109/T117）：SBR 解码已实现（1.3.0 开发中，he.mp4 可解 44.1k/2ch、879,866 帧，与 ffmpeg 整体 SNR 27.48 dB，未达原 ≥110 dB 门禁，跟踪 T117）；PS（HE-AAC v2）仍拒收 `HeAacUnsupported`（File1–4 实测全拒；ASC syncExt `0x548 psPresent=1` 已在 `open` 拒收，带内 id=2+SCE 继续兜底）。`mdhd.timescale == 2×` 不再单独作为拒收判据（T115，AAC-LC 22,050+timescale 44,100 合法）；`probe` 仍只回答格式，能力判断在 `open`/解码层。
+- **HE-AAC 现状**（C-51、05 T109/T117）：SBR 解码已实现（1.3.0 开发中，he.mp4 可解 44.1k/2ch、879,866 帧，与 ffmpeg 整体 SNR **131.33 dB**、最大绝对差 6.56e-7（原 ≥110 dB 草案线通过；门禁 v4 分带阈值/逐样本黄金待落地，T117））；PS（HE-AAC v2）仍拒收 `HeAacUnsupported`（File1–4 实测全拒；ASC syncExt `0x548 psPresent=1` 已在 `open` 拒收，带内 id=2+SCE 继续兜底）。`mdhd.timescale == 2×` 不再单独作为拒收判据（T115，AAC-LC 22,050+timescale 44,100 合法）；`probe` 仍只回答格式，能力判断在 `open`/解码层。
 - **FLAC 的大块 × 多声道组合会被拒绝**：`blocksize × channels` 超出预算表时 `open()` 返回 `UNSUPPORTED`，不静默降级。
 - **FLAC 32-bit 立体声走 33 位侧声道**：mid/left/right-side 的侧声道位宽 = bps+1 = 33（RFC 9639 §9.2.2），已支持并有单测；与真实 `flac -8 --lax` 样本逐字节对拍通过。
 - **WAV 的 `data` 长度超标按文件尾钳制**：流式（`0xFFFFFFFF`）或中断录音的 `data` 长度大于实际字节时，读到文件尾为止、`total_frames` 报实际帧数（09 C-36）；`fmt ` 等结构块仍按 T17 严判。
