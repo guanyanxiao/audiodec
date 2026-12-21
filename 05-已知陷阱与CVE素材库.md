@@ -1012,3 +1012,11 @@
 - 证据：读码即得（`frame.rs:232`）；ID3v2.4 §3.1 footer flag 才是 0x10。起草 C-52 时由千问外部审查 #13 指出。
 - **修复（2026-12-21，随 C-52 v3）**：footer 判断改成 `major == 4 && (flags & 0x10) != 0`；版本只认 2/3/4；头不足 10 字节的 `ID3` 前缀返回 `None`；负例 `tests/mp3.rs::probe_id3_v23_experimental_flag_does_not_shift_offset`、`tests/aac.rs::probe_id3_v23_experimental_flag_then_adts`、`id3v2_syncsafe_length` 补 v2.3 0x10 → 20 字节断言。
 - 必守：ID3 版本相关的位语义必须带版本门控，不能跨版本复用同一 bit。
+
+### T117 SBR 数值精度未达原 ≥110 dB 门禁（当前 27.48 dB，跟踪中） `[I]`
+
+- 现象（2026-12-21，e66cde7 实测）：he.mp4 可解 44,100 Hz / 2ch / f32、879,866 帧、无 NaN/Inf、无样本级 lag，RMS 0.19617 vs ffmpeg 0.19613；但整体 SNR 仅 **27.48 dB**（早期帧 20–27 dB，后期个别帧 50–60 dB），距 09 C-51 v4 门禁 v4 的参考精度/原草案 ≥110 dB 差约 82 dB，属算法级偏差而非 f32 舍入。
+- 证据：`/tmp/he_ref.f32` 与解码输出对拍；`cargo test --workspace` 238 例通过（当前无 SBR SNR 硬门禁）。
+- 现状口径：**功能可用、精度未达标**；README/09/10 不得把 SBR 写成“达标/完整支持 HE-AAC”。C-51 v4 门禁 v4 的逐样本黄金比对与分段阈值（11.025–12 / 12–20 / 20–22.05 kHz）尚未落地，与本条一并待办。
+- 待办：定位 QMF/包络/噪声底/`bs_invf`/harmonic 偏差；建立分段 SNR 趋势测试（先记录不设硬门禁）；收敛到阈值后再改门禁。
+- 关联：09 C-51“v4 落地补记”、10 v1.45；三司会审裁决 `~/reviews/2026-12-21-audiodec-c51-sbr-doc-tribunal.md`。
