@@ -322,8 +322,11 @@ fn rejects_out_of_scope_and_corrupt() {
     let bytes = build(b"RIFF", b"AVI ", &[(b"fmt ", fmt_pcm(1, 1, 8000, 16, 2))]);
     assert_eq!(open_err(bytes), DecodeError::InvalidData);
 
-    // ADPCM（G.711 自 C-43 起已支持，ADPCM 仍在能力外）。
+    // ADPCM 自 C-53 起支持 MS/IMA 4-bit；缺少 wSamplesPerBlock 的残缺 fmt 仍是坏数据。
     let bytes = wav(fmt_pcm(2, 1, 8000, 4, 2), data.clone());
+    assert_eq!(open_err(bytes), DecodeError::InvalidData);
+    // 其余压缩 tag（如 GSM 6.10）仍在能力外。
+    let bytes = wav(fmt_pcm(0x0031, 1, 8000, 8, 1), data.clone());
     assert_eq!(open_err(bytes), DecodeError::Unsupported);
 
     // MP3-in-WAV。

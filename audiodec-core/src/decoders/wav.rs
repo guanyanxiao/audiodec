@@ -1,9 +1,11 @@
 //! WAV 解码（07 第二编）。
 //!
-//! 支持 PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE、A-law/µ-law（G.711，09 C-43）；
-//! 明确拒绝 RF64/BW64/RIFX、ADPCM、MP3-in-WAV（C-14）。
+//! 支持 PCM 8/16/24/32、IEEE float 32/64、EXTENSIBLE、A-law/µ-law（G.711，09 C-43）、
+//! MS ADPCM（tag 0x0002）与 IMA ADPCM（tag 0x0011）4-bit（单声道/立体声）；
+//! 拒绝 MP3-in-WAV 与其余 ADPCM 变体（C-14）。
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::bitstream::BlockBuffer;
 use crate::convert::{
@@ -25,6 +27,50 @@ const MAX_CHUNKS: u32 = 4096;
 const DS64_MAX: usize = 28 + 8 * 12;
 /// `ds64` 长度表的表项数上限（超出即拒，不无限读）。
 const DS64_MAX_ENTRIES: u32 = 8;
+/// WAVE_FORMAT_ADPCM（MS ADPCM，4-bit）。
+const TAG_MS_ADPCM: u16 = 0x0002;
+/// WAVE_FORMAT_IMA_ADPCM（IMA ADPCM，4-bit）。
+const TAG_IMA_ADPCM: u16 = 0x0011;
+
+/// ADPCM 变体（均为 4-bit、16-bit 线性输出）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adpcm {
+    Ms,
+    Ima,
+}
+
+/// IMA ADPCM 4-bit 步长表（89 项，09 C-53）。
+const IMA_STEP: [i16; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+/// IMA ADPCM 4-bit 步长索引增量表。
+const IMA_INDEX: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+/// MS ADPCM 差分量化步长自适应表。
+const MS_ADAPT: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230,
+];
+
+/// `fmt ` 块的解析结果（内部形态，不是对外 `PcmFormat`）。
+struct WavFmt {
+    channels: u8,
+    sample_rate: u32,
+    block_align: u16,
+    bits: u8,
+    valid_bits: u8,
+    channel_mask: Option<u32>,
+    kind: Kind,
+    sample_format: SampleFormat,
+    /// ADPCM 变体；PCM/G.711 为 `None`。
+    adpcm: Option<Adpcm>,
+    /// `wSamplesPerBlock`；仅 ADPCM 使用。
+    samples_per_block: u16,
+    /// MS ADPCM 系数表（`fmt ` 尾部 `wNumCoef` 对 `(coeff1, coeff2)`）。
+    coeffs: Vec<(i16, i16)>,
+}
 
 /// 容器存储类型。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,18 +85,10 @@ enum Kind {
     ALaw,
     /// G.711 µ-law：1 字节压缩码 → 16-bit 线性。
     MuLaw,
-}
-
-/// `fmt ` 块的解析结果（内部形态，不是对外 `PcmFormat`）。
-struct WavFmt {
-    channels: u8,
-    sample_rate: u32,
-    block_align: u16,
-    bits: u8,
-    valid_bits: u8,
-    channel_mask: Option<u32>,
-    kind: Kind,
-    sample_format: SampleFormat,
+    /// MS ADPCM 4-bit。
+    MsAdpcm,
+    /// IMA ADPCM 4-bit。
+    ImaAdpcm,
 }
 
 /// WAV 解码器。
@@ -66,6 +104,22 @@ pub struct WavDecoder {
     big_endian: bool,
     pos: u64,
     buf: Option<BlockBuffer>,
+    /// ADPCM 变体；PCM/G.711 为 `None`，走 `fill<T, S>` 零拷贝路径。
+    adpcm: Option<Adpcm>,
+    /// ADPCM 每块输出帧数（`wSamplesPerBlock`）。
+    samples_per_block: usize,
+    /// MS ADPCM 系数表。
+    coeffs: Vec<(i16, i16)>,
+    /// 当前 ADPCM 块解码出的交错 i16 PCM。
+    pcm_block: Vec<i16>,
+    /// 当前块内已消费帧数。
+    pcm_index: usize,
+    /// 当前块内已解码帧数（0 表示需要加载下一块）。
+    pcm_frames: usize,
+    /// seek 后首块需要跳过的块内帧数。
+    adpcm_skip: usize,
+    /// 总输出帧数（ADPCM 为 fact/块估算，PCM 为 data_len/block_align）。
+    total_frames: Option<u64>,
 }
 
 impl Default for WavDecoder {
@@ -88,6 +142,14 @@ impl WavDecoder {
             big_endian: false,
             pos: 0,
             buf: None,
+            adpcm: None,
+            samples_per_block: 0,
+            coeffs: Vec::new(),
+            pcm_block: Vec::new(),
+            pcm_index: 0,
+            pcm_frames: 0,
+            adpcm_skip: 0,
+            total_frames: None,
         }
     }
 
@@ -102,6 +164,14 @@ impl WavDecoder {
         self.big_endian = false;
         self.pos = 0;
         self.buf = None;
+        self.adpcm = None;
+        self.samples_per_block = 0;
+        self.coeffs = Vec::new();
+        self.pcm_block = Vec::new();
+        self.pcm_index = 0;
+        self.pcm_frames = 0;
+        self.adpcm_skip = 0;
+        self.total_frames = None;
     }
 
     /// 解析头并把结果写入 `self`；失败由调用方负责回滚状态。
@@ -128,6 +198,8 @@ impl WavDecoder {
         let mut data: Option<(u64, u64)> = None;
         // RF64：`ds64` 给出的真实 data 字节数（C-45）。
         let mut ds64_data: Option<u64> = None;
+        // `fact` 块的 dwSampleLength（每声道样本数）；ADPCM 用它裁掉块尾填充。
+        let mut fact_frames: Option<u32> = None;
         let mut chunks: u32 = 0;
 
         loop {
@@ -170,6 +242,26 @@ impl WavDecoder {
                 if data.is_some() {
                     break;
                 }
+                continue;
+            }
+
+            if id == b"fact" {
+                // dwSampleLength 为 32-bit；允许 4–64 字节（部分写入器带额外 0）。
+                if !(4..=64).contains(&size64) {
+                    return Err(if size64 < 4 {
+                        DecodeError::InvalidData
+                    } else {
+                        DecodeError::LimitExceeded
+                    });
+                }
+                let mut raw = [0u8; 64];
+                let want = size64 as usize;
+                let slice = raw.get_mut(..want).ok_or(DecodeError::Internal)?;
+                read_exact(src, slice)?;
+                if padded > size64 {
+                    skip(src, 1)?;
+                }
+                fact_frames = u32_ord(slice, 0, big_endian);
                 continue;
             }
 
@@ -220,25 +312,92 @@ impl WavDecoder {
             skip(src, padded)?;
         }
 
-        let fmt = parsed_fmt.ok_or(DecodeError::InvalidData)?;
+        let mut fmt = parsed_fmt.ok_or(DecodeError::InvalidData)?;
         let (data_offset, data_size) = data.ok_or(DecodeError::InvalidData)?;
 
         if fmt.channels == 0 || fmt.block_align == 0 {
             return Err(DecodeError::InvalidData);
         }
-        let expect_align = usize::from(fmt.channels)
-            .checked_mul(usize::from(fmt.bits).div_ceil(8))
-            .ok_or(DecodeError::LimitExceeded)?;
-        if expect_align != usize::from(fmt.block_align) {
-            return Err(DecodeError::InvalidData);
+        let channels = usize::from(fmt.channels);
+        let block_align = usize::from(fmt.block_align);
+        if let Some(adpcm) = fmt.adpcm {
+            // RIFX 的 ADPCM 头字节序无真实样本可对拍，明确拒绝。
+            if big_endian {
+                return Err(DecodeError::Unsupported);
+            }
+            if block_align > BUF_CAP {
+                return Err(DecodeError::LimitExceeded);
+            }
+            let expected =
+                adpcm_block_frames(adpcm, channels, block_align).ok_or(DecodeError::InvalidData)?;
+            if usize::from(fmt.samples_per_block) != expected {
+                return Err(DecodeError::InvalidData);
+            }
+        } else {
+            let expect_align = channels
+                .checked_mul(usize::from(fmt.bits).div_ceil(8))
+                .ok_or(DecodeError::LimitExceeded)?;
+            if expect_align != block_align {
+                return Err(DecodeError::InvalidData);
+            }
         }
 
         let buffer = BlockBuffer::new(BUF_CAP).map_err(DecodeError::from_source)?;
 
-        // G.711 是"8-bit 存储、16-bit 线性"：对外位深按解码后的口径报 16（C-43）。
-        let companded = matches!(fmt.kind, Kind::ALaw | Kind::MuLaw);
-        let report_bits = if companded { 16 } else { fmt.bits };
-        let report_valid = if companded { 16 } else { fmt.valid_bits };
+        let data_len = if src.is_seekable() {
+            let len = data_size.min(
+                src.len_hint()
+                    .unwrap_or(data_size)
+                    .saturating_sub(data_offset),
+            );
+            Some(len)
+        } else {
+            None
+        };
+
+        let total_frames = if let Some(adpcm) = fmt.adpcm {
+            let spb = u64::from(fmt.samples_per_block);
+            let computed = data_len.map(|len| {
+                let full = len / block_align as u64;
+                let rem = (len % block_align as u64) as usize;
+                full.saturating_mul(spb)
+                    .saturating_add(adpcm_partial_frames(adpcm, channels, block_align, rem) as u64)
+            });
+            match fact_frames {
+                Some(n) => {
+                    let n64 = u64::from(n);
+                    if let Some(cap) = computed {
+                        if n64 > cap {
+                            return Err(DecodeError::InvalidData);
+                        }
+                    }
+                    Some(n64)
+                }
+                None => computed,
+            }
+        } else {
+            data_len.map(|len| len / block_align as u64)
+        };
+
+        let mut pcm_block = Vec::new();
+        if fmt.adpcm.is_some() {
+            let cap_samples = usize::from(fmt.samples_per_block)
+                .checked_mul(channels)
+                .ok_or(DecodeError::LimitExceeded)?;
+            pcm_block
+                .try_reserve_exact(cap_samples)
+                .map_err(|_| DecodeError::OutOfMemory)?;
+            pcm_block.resize(cap_samples, 0);
+        }
+
+        // G.711 是"8-bit 存储、16-bit 线性"；ADPCM 是"4-bit 压缩、16-bit 线性"：
+        // 对外位深按解码后的口径报 16（C-43 / C-53）。
+        let linear16 = matches!(
+            fmt.kind,
+            Kind::ALaw | Kind::MuLaw | Kind::MsAdpcm | Kind::ImaAdpcm
+        );
+        let report_bits = if linear16 { 16 } else { fmt.bits };
+        let report_valid = if linear16 { 16 } else { fmt.valid_bits };
 
         self.fmt = PcmFormat {
             sample_rate: fmt.sample_rate,
@@ -250,20 +409,19 @@ impl WavDecoder {
         };
         self.kind = fmt.kind;
         self.big_endian = big_endian;
-        self.block_align = usize::from(fmt.block_align);
+        self.block_align = block_align;
         self.data_offset = data_offset;
-        self.data_len = if src.is_seekable() {
-            let len = data_size.min(
-                src.len_hint()
-                    .unwrap_or(data_size)
-                    .saturating_sub(data_offset),
-            );
-            Some(len)
-        } else {
-            None
-        };
+        self.data_len = data_len;
         self.pos = 0;
         self.buf = Some(buffer);
+        self.adpcm = fmt.adpcm;
+        self.samples_per_block = usize::from(fmt.samples_per_block);
+        self.coeffs = core::mem::take(&mut fmt.coeffs);
+        self.pcm_block = pcm_block;
+        self.pcm_index = 0;
+        self.pcm_frames = 0;
+        self.adpcm_skip = 0;
+        self.total_frames = total_frames;
 
         // 回到 data 起点；data 先于 fmt 的情形已在前文跳读过。
         if src.is_seekable() {
@@ -335,6 +493,103 @@ impl WavDecoder {
         Ok(frames * channels)
     }
 
+    /// ADPCM 路径：按块解码为 16-bit 线性，再按请求格式转换输出。
+    fn fill_adpcm<T>(&mut self, out: &mut [T]) -> Result<usize, DecodeError>
+    where
+        T: CastFrom<PcmS16> + Copy,
+    {
+        let channels = usize::from(self.fmt.channels);
+        if channels == 0 || self.adpcm.is_none() {
+            return Err(DecodeError::Internal);
+        }
+        let cap_frames = out.len() / channels;
+        if cap_frames == 0 {
+            return Err(DecodeError::InvalidArg);
+        }
+        let remaining = self
+            .total_frames
+            .map_or(u64::MAX, |total| total.saturating_sub(self.pos));
+        let want = usize::try_from((cap_frames as u64).min(remaining))
+            .map_err(|_| DecodeError::Internal)?;
+        if want == 0 {
+            return Ok(0);
+        }
+
+        let mut done = 0usize;
+        while done < want {
+            if self.pcm_index >= self.pcm_frames {
+                if !self.load_adpcm_block()? {
+                    break;
+                }
+                let skip = self.adpcm_skip;
+                self.adpcm_skip = 0;
+                self.pcm_index = skip.min(self.pcm_frames);
+                if self.pcm_index >= self.pcm_frames {
+                    continue;
+                }
+            }
+            let avail = self.pcm_frames - self.pcm_index;
+            let take = (want - done).min(avail);
+            let base = self
+                .pcm_index
+                .checked_mul(channels)
+                .ok_or(DecodeError::Internal)?;
+            let end = base
+                .checked_add(take.checked_mul(channels).ok_or(DecodeError::Internal)?)
+                .ok_or(DecodeError::Internal)?;
+            let src = self.pcm_block.get(base..end).ok_or(DecodeError::Internal)?;
+            let out_base = done.checked_mul(channels).ok_or(DecodeError::Internal)?;
+            let out_end = out_base
+                .checked_add(take.checked_mul(channels).ok_or(DecodeError::Internal)?)
+                .ok_or(DecodeError::Internal)?;
+            let dst = out
+                .get_mut(out_base..out_end)
+                .ok_or(DecodeError::Internal)?;
+            for (cell, sample) in dst.iter_mut().zip(src.iter()) {
+                *cell = T::cast(PcmS16(*sample));
+            }
+            self.pcm_index += take;
+            done += take;
+        }
+        self.pos = self.pos.saturating_add(done as u64);
+        Ok(done * channels)
+    }
+
+    /// 从当前块缓冲读入并解码一个 ADPCM 块；返回 `false` 表示已到 EOF。
+    fn load_adpcm_block(&mut self) -> Result<bool, DecodeError> {
+        let adpcm = self.adpcm.ok_or(DecodeError::Internal)?;
+        let channels = usize::from(self.fmt.channels);
+        let block = self.block_align;
+        let spb = self.samples_per_block;
+        let header = adpcm_header_len(adpcm, channels)?;
+        let Self {
+            buf,
+            src,
+            coeffs,
+            pcm_block,
+            pcm_frames,
+            pcm_index,
+            ..
+        } = self;
+        let buf = buf.as_mut().ok_or(DecodeError::Internal)?;
+        let src = src.as_mut().ok_or(DecodeError::Internal)?;
+        let avail = buf.ensure(&mut **src, block)?;
+        let n = avail.min(block);
+        if n < header {
+            if n > 0 {
+                let _ = buf.take(n);
+            }
+            *pcm_frames = 0;
+            *pcm_index = 0;
+            return Ok(false);
+        }
+        let chunk = buf.take(n).ok_or(DecodeError::Internal)?;
+        let frames = decode_adpcm_block(adpcm, channels, coeffs, chunk, pcm_block, spb)?;
+        *pcm_frames = frames;
+        *pcm_index = 0;
+        Ok(frames > 0)
+    }
+
     fn ensure_open(&self) -> Result<(), DecodeError> {
         match self.state {
             DecoderState::Opened => Ok(()),
@@ -363,6 +618,9 @@ macro_rules! dispatch_fill {
             // G.711 是 1 字节码，没有字节序问题（C-43）。
             (Kind::ALaw, _) => $s.fill::<$t, PcmALaw>($buf),
             (Kind::MuLaw, _) => $s.fill::<$t, PcmMuLaw>($buf),
+            // ADPCM 已在内部解码为 16-bit 线性，RIFX 变体在 open 时拒绝。
+            (Kind::MsAdpcm, _) => $s.fill_adpcm::<$t>($buf),
+            (Kind::ImaAdpcm, _) => $s.fill_adpcm::<$t>($buf),
         }
     };
 }
@@ -407,10 +665,12 @@ impl Decoder for WavDecoder {
     fn seek(&mut self, frame: u64) -> Result<u64, DecodeError> {
         self.ensure_open()?;
         let block = self.block_align as u64;
-        let (total, seekable) = {
-            let src = self.src.as_ref().ok_or(DecodeError::Internal)?;
-            (self.data_len.map(|len| len / block), src.is_seekable())
-        };
+        let total = self.total_frames;
+        let seekable = self
+            .src
+            .as_ref()
+            .ok_or(DecodeError::Internal)?
+            .is_seekable();
         if !seekable {
             return Err(DecodeError::Unsupported);
         }
@@ -419,6 +679,35 @@ impl Decoder for WavDecoder {
             Some(t) => frame.min(t),
             None => frame,
         };
+
+        if self.adpcm.is_some() {
+            let spb = self.samples_per_block as u64;
+            if spb == 0 {
+                return Err(DecodeError::Internal);
+            }
+            // ADPCM 的块内包含多帧：定位到目标所在块，解码后跳过块内偏移。
+            let block_index = target / spb;
+            let intra = usize::try_from(target % spb).map_err(|_| DecodeError::InvalidArg)?;
+            let offset = block_index
+                .checked_mul(block)
+                .ok_or(DecodeError::InvalidArg)?;
+            let abs = self
+                .data_offset
+                .checked_add(offset)
+                .ok_or(DecodeError::InvalidArg)?;
+            let src = self.src.as_mut().ok_or(DecodeError::Internal)?;
+            src.seek(SeekFrom::Start(abs))
+                .map_err(DecodeError::from_source)?;
+            if let Some(buf) = self.buf.as_mut() {
+                buf.reset();
+            }
+            self.pcm_frames = 0;
+            self.pcm_index = 0;
+            self.adpcm_skip = intra;
+            self.pos = target;
+            return Ok(target);
+        }
+
         let offset = target.checked_mul(block).ok_or(DecodeError::InvalidArg)?;
         let abs = self
             .data_offset
@@ -440,7 +729,7 @@ impl Decoder for WavDecoder {
     }
 
     fn get_total_frames(&self) -> Option<u64> {
-        self.data_len.map(|len| len / self.block_align as u64)
+        self.total_frames
     }
 
     fn get_pcm_format(&self) -> PcmFormat {
@@ -455,6 +744,12 @@ impl Decoder for WavDecoder {
         self.reset_all();
         Ok(())
     }
+}
+
+fn i16_le(bytes: &[u8], off: usize) -> Option<i16> {
+    let end = off.checked_add(2)?;
+    let s = bytes.get(off..end)?;
+    Some(i16::from_le_bytes([*s.first()?, *s.get(1)?]))
 }
 
 fn u16_ord(bytes: &[u8], off: usize, be: bool) -> Option<u16> {
@@ -523,6 +818,66 @@ fn parse_fmt(bytes: &[u8], be: bool) -> Result<WavFmt, DecodeError> {
     if sample_rate == 0 {
         return Err(DecodeError::InvalidData);
     }
+
+    // ADPCM 4-bit：只支持 MS / IMA、单声道/立体声、小端 WAV（C-53）。
+    if matches!(tag, TAG_MS_ADPCM | TAG_IMA_ADPCM) {
+        if be || bits != 4 || channels > 2 {
+            return Err(DecodeError::Unsupported);
+        }
+        if cb_size < 2 || bytes.len() < 20 {
+            return Err(DecodeError::InvalidData);
+        }
+        let spb = u16_ord(bytes, 18, false).ok_or(DecodeError::InvalidData)?;
+        if spb == 0 {
+            return Err(DecodeError::InvalidData);
+        }
+        let (adpcm, kind, coeffs) = if tag == TAG_MS_ADPCM {
+            if cb_size < 4 || bytes.len() < 22 {
+                return Err(DecodeError::InvalidData);
+            }
+            let num = usize::from(u16_ord(bytes, 20, false).ok_or(DecodeError::InvalidData)?);
+            if num == 0 {
+                return Err(DecodeError::InvalidData);
+            }
+            let need = num
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(22))
+                .ok_or(DecodeError::LimitExceeded)?;
+            if need > bytes.len() {
+                return Err(DecodeError::InvalidData);
+            }
+            let mut coeffs = Vec::new();
+            coeffs
+                .try_reserve_exact(num)
+                .map_err(|_| DecodeError::OutOfMemory)?;
+            for i in 0..num {
+                let off = i
+                    .checked_mul(4)
+                    .and_then(|o| o.checked_add(22))
+                    .ok_or(DecodeError::Internal)?;
+                let c1 = i16_le(bytes, off).ok_or(DecodeError::InvalidData)?;
+                let c2 = i16_le(bytes, off + 2).ok_or(DecodeError::InvalidData)?;
+                coeffs.push((c1, c2));
+            }
+            (Adpcm::Ms, Kind::MsAdpcm, coeffs)
+        } else {
+            (Adpcm::Ima, Kind::ImaAdpcm, Vec::new())
+        };
+        return Ok(WavFmt {
+            channels: channels as u8,
+            sample_rate,
+            block_align,
+            bits: 4,
+            valid_bits: 4,
+            channel_mask: None,
+            kind,
+            sample_format: SampleFormat::Int,
+            adpcm: Some(adpcm),
+            samples_per_block: spb,
+            coeffs,
+        });
+    }
+
     if !matches!(bits, 8 | 16 | 24 | 32 | 64) {
         return Err(DecodeError::Unsupported);
     }
@@ -591,7 +946,7 @@ fn parse_fmt(bytes: &[u8], be: bool) -> Result<WavFmt, DecodeError> {
                 return Err(DecodeError::Unsupported);
             }
         }
-        // ADPCM/MP3-in-WAV 等一律能力外（C-14）。
+        // MP3-in-WAV 等其余压缩 tag 一律能力外（C-14）。
         _ => return Err(DecodeError::Unsupported),
     }
 
@@ -614,5 +969,293 @@ fn parse_fmt(bytes: &[u8], be: bool) -> Result<WavFmt, DecodeError> {
         channel_mask,
         kind,
         sample_format,
+        adpcm: None,
+        samples_per_block: 0,
+        coeffs: Vec::new(),
     })
+}
+
+/// ADPCM 每块头字节数（已确保 `channels` 为 1 或 2）。
+fn adpcm_header_len(adpcm: Adpcm, channels: usize) -> Result<usize, DecodeError> {
+    let per = match adpcm {
+        Adpcm::Ms => 7usize,
+        Adpcm::Ima => 4usize,
+    };
+    per.checked_mul(channels).ok_or(DecodeError::Internal)
+}
+
+/// 完整块应输出的帧数（与 `wSamplesPerBlock` 校验）。
+fn adpcm_block_frames(adpcm: Adpcm, channels: usize, block: usize) -> Option<usize> {
+    let header = adpcm_header_len(adpcm, channels).ok()?;
+    if channels == 0 || block <= header {
+        return None;
+    }
+    let body = block - header;
+    match adpcm {
+        Adpcm::Ms => 2usize.checked_add((body / channels).checked_mul(2)?),
+        Adpcm::Ima => {
+            let group = channels.checked_mul(4)?;
+            1usize.checked_add((body / group).checked_mul(8)?)
+        }
+    }
+}
+
+/// 不完整尾块（`rem < block_align`）可输出的帧数。
+fn adpcm_partial_frames(adpcm: Adpcm, channels: usize, block: usize, rem: usize) -> usize {
+    if rem > block {
+        return 0;
+    }
+    let header = match adpcm_header_len(adpcm, channels) {
+        Ok(h) => h,
+        Err(_) => return 0,
+    };
+    if rem < header || channels == 0 {
+        return 0;
+    }
+    let body = rem - header;
+    match adpcm {
+        Adpcm::Ms => {
+            let groups = body.checked_div(channels).unwrap_or(0);
+            2usize.saturating_add(groups.saturating_mul(2))
+        }
+        Adpcm::Ima => {
+            let group = channels.saturating_mul(4);
+            let groups = body.checked_div(group).unwrap_or(0);
+            1usize.saturating_add(groups.saturating_mul(8))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MsState {
+    c1: i32,
+    c2: i32,
+    idelta: i32,
+    s1: i16,
+    s2: i16,
+}
+
+#[derive(Clone, Copy)]
+struct ImaState {
+    predictor: i16,
+    index: u8,
+}
+
+fn put_sample(out: &mut [i16], idx: usize, value: i16) -> Result<(), DecodeError> {
+    *out.get_mut(idx).ok_or(DecodeError::Internal)? = value;
+    Ok(())
+}
+
+fn put_frame(
+    out: &mut [i16],
+    frame: usize,
+    channels: usize,
+    ch: usize,
+    value: i16,
+) -> Result<(), DecodeError> {
+    let idx = frame
+        .checked_mul(channels)
+        .and_then(|base| base.checked_add(ch))
+        .ok_or(DecodeError::Internal)?;
+    put_sample(out, idx, value)
+}
+
+fn expand_ms(st: &mut MsState, nibble: u8) -> i16 {
+    let n = if nibble & 0x08 != 0 {
+        i32::from(nibble) - 16
+    } else {
+        i32::from(nibble)
+    };
+    // MS ADPCM 系数按 256 缩放（fmt 中给出的即为 Q8 标准系数）。
+    let base = (i64::from(st.s1) * i64::from(st.c1) + i64::from(st.s2) * i64::from(st.c2)) / 256;
+    let pred = base + i64::from(n) * i64::from(st.idelta);
+    let clipped = pred.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+    st.s2 = st.s1;
+    st.s1 = clipped;
+    let scale = MS_ADAPT.get(usize::from(nibble)).copied().unwrap_or(230);
+    let delta = (i64::from(scale) * i64::from(st.idelta)) >> 8;
+    st.idelta = delta.clamp(16, i64::from(i32::MAX / 768)) as i32;
+    st.s1
+}
+
+fn expand_ima(st: &mut ImaState, nibble: u8) -> i16 {
+    let idx = usize::from(nibble & 0x0F);
+    let step = IMA_STEP
+        .get(usize::from(st.index))
+        .copied()
+        .map(i32::from)
+        .unwrap_or(0);
+    let delta_idx = IMA_INDEX.get(idx).copied().map(i32::from).unwrap_or(-1);
+    let next_idx = (i32::from(st.index) + delta_idx).clamp(0, 88) as u8;
+    let delta = i32::from(nibble & 0x07);
+    let diff = ((2 * delta + 1) * step) >> 3;
+    let pred = i32::from(st.predictor) + if nibble & 0x08 != 0 { -diff } else { diff };
+    st.predictor = pred.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    st.index = next_idx;
+    st.predictor
+}
+
+/// 解码 MS ADPCM 块（单声道/立体声），返回输出的交错帧数。
+fn decode_ms_block(
+    channels: usize,
+    coeffs: &[(i16, i16)],
+    data: &[u8],
+    out: &mut [i16],
+) -> Result<usize, DecodeError> {
+    if channels == 0 || channels > 2 || data.len() < 7 * channels {
+        return Ok(0);
+    }
+    let mut states = [MsState {
+        c1: 0,
+        c2: 0,
+        idelta: 0,
+        s1: 0,
+        s2: 0,
+    }; 2];
+    let mut off;
+    if channels == 1 {
+        let predictor = usize::from(*data.first().ok_or(DecodeError::InvalidData)?);
+        let (c1, c2) = *coeffs.get(predictor).ok_or(DecodeError::InvalidData)?;
+        let idelta = i32::from(i16_le(data, 1).ok_or(DecodeError::InvalidData)?);
+        let sample1 = i16_le(data, 3).ok_or(DecodeError::InvalidData)?;
+        let sample2 = i16_le(data, 5).ok_or(DecodeError::InvalidData)?;
+        let st = states.first_mut().ok_or(DecodeError::Internal)?;
+        *st = MsState {
+            c1: i32::from(c1),
+            c2: i32::from(c2),
+            idelta,
+            s1: sample1,
+            s2: sample2,
+        };
+        put_frame(out, 0, 1, 0, sample2)?;
+        put_frame(out, 1, 1, 0, sample1)?;
+        off = 7;
+    } else {
+        // 立体声块头按字段分声道排列（predictor[2], idelta[2], sample1[2], sample2[2]）。
+        let p0 = usize::from(*data.first().ok_or(DecodeError::InvalidData)?);
+        let p1 = usize::from(*data.get(1).ok_or(DecodeError::InvalidData)?);
+        let (c1_0, c2_0) = *coeffs.get(p0).ok_or(DecodeError::InvalidData)?;
+        let (c1_1, c2_1) = *coeffs.get(p1).ok_or(DecodeError::InvalidData)?;
+        let d0 = i32::from(i16_le(data, 2).ok_or(DecodeError::InvalidData)?);
+        let d1 = i32::from(i16_le(data, 4).ok_or(DecodeError::InvalidData)?);
+        let s1_0 = i16_le(data, 6).ok_or(DecodeError::InvalidData)?;
+        let s1_1 = i16_le(data, 8).ok_or(DecodeError::InvalidData)?;
+        let s2_0 = i16_le(data, 10).ok_or(DecodeError::InvalidData)?;
+        let s2_1 = i16_le(data, 12).ok_or(DecodeError::InvalidData)?;
+        let st0 = states.first_mut().ok_or(DecodeError::Internal)?;
+        *st0 = MsState {
+            c1: i32::from(c1_0),
+            c2: i32::from(c2_0),
+            idelta: d0,
+            s1: s1_0,
+            s2: s2_0,
+        };
+        let st1 = states.get_mut(1).ok_or(DecodeError::Internal)?;
+        *st1 = MsState {
+            c1: i32::from(c1_1),
+            c2: i32::from(c2_1),
+            idelta: d1,
+            s1: s1_1,
+            s2: s2_1,
+        };
+        put_frame(out, 0, 2, 0, s2_0)?;
+        put_frame(out, 0, 2, 1, s2_1)?;
+        put_frame(out, 1, 2, 0, s1_0)?;
+        put_frame(out, 1, 2, 1, s1_1)?;
+        off = 14;
+    }
+
+    let mut frame = 2usize;
+    while let Some(&byte) = data.get(off) {
+        off += 1;
+        if channels == 1 {
+            let st = states.first_mut().ok_or(DecodeError::Internal)?;
+            let hi = expand_ms(st, byte >> 4);
+            put_frame(out, frame, 1, 0, hi)?;
+            frame += 1;
+            let lo = expand_ms(st, byte & 0x0F);
+            put_frame(out, frame, 1, 0, lo)?;
+            frame += 1;
+        } else {
+            let st0 = states.first_mut().ok_or(DecodeError::Internal)?;
+            let hi = expand_ms(st0, byte >> 4);
+            let st1 = states.get_mut(1).ok_or(DecodeError::Internal)?;
+            let lo = expand_ms(st1, byte & 0x0F);
+            put_frame(out, frame, 2, 0, hi)?;
+            put_frame(out, frame, 2, 1, lo)?;
+            frame += 1;
+        }
+    }
+    Ok(frame)
+}
+
+/// 解码 IMA ADPCM WAV 块（单声道/立体声），返回输出的交错帧数。
+fn decode_ima_block(channels: usize, data: &[u8], out: &mut [i16]) -> Result<usize, DecodeError> {
+    let header = 4usize.checked_mul(channels).ok_or(DecodeError::Internal)?;
+    if channels == 0 || channels > 2 || data.len() < header {
+        return Ok(0);
+    }
+    let mut states = [ImaState {
+        predictor: 0,
+        index: 0,
+    }; 2];
+    for c in 0..channels {
+        let off = c.checked_mul(4).ok_or(DecodeError::Internal)?;
+        let predictor = i16_le(data, off).ok_or(DecodeError::InvalidData)?;
+        let step_index = u16_ord(data, off + 2, false).ok_or(DecodeError::InvalidData)?;
+        if step_index > 88 {
+            return Err(DecodeError::InvalidData);
+        }
+        let st = states.get_mut(c).ok_or(DecodeError::Internal)?;
+        *st = ImaState {
+            predictor,
+            index: step_index as u8,
+        };
+        put_frame(out, 0, channels, c, predictor)?;
+    }
+
+    let group_bytes = header;
+    let mut off = header;
+    let mut frame_base = 1usize;
+    while data.len().saturating_sub(off) >= group_bytes {
+        for c in 0..channels {
+            let ch_off = off
+                .checked_add(c.checked_mul(4).ok_or(DecodeError::Internal)?)
+                .ok_or(DecodeError::Internal)?;
+            let st = states.get_mut(c).ok_or(DecodeError::Internal)?;
+            for b in 0..4usize {
+                let byte = *data
+                    .get(ch_off.checked_add(b).ok_or(DecodeError::Internal)?)
+                    .ok_or(DecodeError::InvalidData)?;
+                let lo = expand_ima(st, byte & 0x0F);
+                let hi = expand_ima(st, byte >> 4);
+                let f0 = frame_base
+                    .checked_add(b.checked_mul(2).ok_or(DecodeError::Internal)?)
+                    .ok_or(DecodeError::Internal)?;
+                put_frame(out, f0, channels, c, lo)?;
+                put_frame(out, f0 + 1, channels, c, hi)?;
+            }
+        }
+        frame_base += 8;
+        off += group_bytes;
+    }
+    Ok(frame_base)
+}
+
+fn decode_adpcm_block(
+    adpcm: Adpcm,
+    channels: usize,
+    coeffs: &[(i16, i16)],
+    data: &[u8],
+    out: &mut [i16],
+    spb: usize,
+) -> Result<usize, DecodeError> {
+    let frames = match adpcm {
+        Adpcm::Ms => decode_ms_block(channels, coeffs, data, out)?,
+        Adpcm::Ima => decode_ima_block(channels, data, out)?,
+    };
+    if frames > spb {
+        return Err(DecodeError::Internal);
+    }
+    Ok(frames)
 }

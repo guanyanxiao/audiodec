@@ -35,13 +35,47 @@
 | `aac/aac_bad_mid_trunc.aac` | 截断到 **6850 B**（约 40%） | 中途截断：已解帧保留、不补零 |
 | `aac/aac_bad_trunc.aac` | 截断到 **537 B**（仅首帧） | 极短输入的边界 |
 
-## 三、fuzz 产物
+## 三、WAV ADPCM 固定样本（C-53，2026-12-21）
+
+生成工具：ffmpeg 4.4.2（`adpcm_ms` / `adpcm_ima_wav` 编码器）。四份均为 44,100 Hz 正弦 440 Hz、时长 0.11 s；
+`.s16le` 为同一 ffmpeg 解码该 `.wav` 的 16-bit 交错参考 PCM，用例 `tests/wav_adpcm.rs` 逐字节对拍。
+
+| 文件 | 参数 | 帧数 / 块数 | 用途 |
+| --- | --- | --- | --- |
+| `wav/ms_mono_44100_1.wav` + `.s16le` | WAVE_FORMAT_ADPCM 0x0002，44,100 Hz / 1 ch / 4-bit，block_align=1024，wSamplesPerBlock=2036 | 6,108 帧 / 3 块 | MS ADPCM 单声道逐字节对拍 |
+| `wav/ms_stereo_44100_2.wav` + `.s16le` | WAVE_FORMAT_ADPCM 0x0002，44,100 Hz / 2 ch / 4-bit，block_align=1024，wSamplesPerBlock=1012 | 5,060 帧 / 5 块 | MS ADPCM 立体声块头字段交错布局 |
+| `wav/ima_mono_44100_1.wav` + `.s16le` | WAVE_FORMAT_IMA_ADPCM 0x0011，44,100 Hz / 1 ch / 4-bit，block_align=1024，wSamplesPerBlock=2041 | 6,123 帧 / 3 块 | IMA ADPCM 单声道逐字节对拍 |
+| `wav/ima_stereo_44100_2.wav` + `.s16le` | WAVE_FORMAT_IMA_ADPCM 0x0011，44,100 Hz / 2 ch / 4-bit，block_align=1024，wSamplesPerBlock=1017 | 5,085 帧 / 5 块 | IMA ADPCM 立体声分组交织 |
+
+原始生成命令（把 `NAME` 换成对应文件名，`CH` 为 1/2，`CODEC` 为 `adpcm_ms`/`adpcm_ima_wav`）：
+
+```sh
+ffmpeg -v error -y -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=0.11" \
+  -ac CH -c:a CODEC audiodec-core/tests/data/wav/NAME.wav
+ffmpeg -v error -y -i audiodec-core/tests/data/wav/NAME.wav \
+  -f s16le -acodec pcm_s16le audiodec-core/tests/data/wav/NAME.s16le
+```
+
+参考文件 sha256：
+
+```
+97e018c6a3f923ac98d6efa86e3f69ec45c672576c6fe60654d3dabfac4b9cbf  ima_mono_44100_1.wav
+7dad500834209eea10c8c2e30d9f4cd22358c17b146dc52febc962ccda47471b  ima_mono_44100_1.s16le
+d3e755ea6cb56dce8d92adfd67298fcfc15b981ba56e0bc2f4cc9ef46ff5e442  ima_stereo_44100_2.wav
+f5f1e2cc000ef39528afb1573a65d59e0ae2c82435bf4d81997298612721ec7b  ima_stereo_44100_2.s16le
+e1326314fe5320903130620e1a3063f526fe59ef917238d8a19582a6b9776286  ms_mono_44100_1.wav
+a5295061344ec06df91768e47837a47360f57d197abe882406f5894f2a5498f9  ms_mono_44100_1.s16le
+d5a50f907a470c9a2083deb865dd7f9fb3a62b99f711b1f5b6bd7ff65948c047  ms_stereo_44100_2.wav
+bec0feb20ea23b8a9277c4f232061d3639775d522319797c58ecf29cc22c9b8a  ms_stereo_44100_2.s16le
+```
+
+## 四、fuzz 产物
 
 | 文件 | 说明 |
 | --- | --- |
 | `hang_c2e33f69.mp3` | fuzz 发现的**挂起**输入（MPEG-2 8000 Hz 单声道，2390 B），文件名即 fuzz 内容哈希；已修复并固化为回归样本，对应 05 T91 / 09 C-35 |
 
-## 四、规则
+## 五、规则
 
 1. 新增样本必须在此登记：文件、参数、用途、**原始生成命令或篡改偏移**。
 2. 禁止提交来源不明、含版权内容的音频（03 第八编）。

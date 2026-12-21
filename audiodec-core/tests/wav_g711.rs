@@ -154,7 +154,7 @@ fn g711_stereo_seek_and_f32_path() {
 }
 
 #[test]
-fn g711_wrong_bits_and_adpcm_stay_unsupported() {
+fn g711_wrong_bits_and_non_4bit_adpcm_stay_unsupported() {
     // A-law 规范固定 8-bit 容器；写 16 一律拒绝，不猜。
     let e = match open(wav(fmt_pcm(6, 1, 8000, 16, 2), vec![0u8; 8])) {
         Ok(_) => panic!("16-bit alaw 必须拒绝"),
@@ -162,9 +162,9 @@ fn g711_wrong_bits_and_adpcm_stay_unsupported() {
     };
     assert_eq!(e, DecodeError::Unsupported);
 
-    // IMA ADPCM（tag 0x11）仍能力外（C-14）。
-    let e = match open(wav(fmt_pcm(0x11, 1, 8000, 4, 256), vec![0u8; 256])) {
-        Ok(_) => panic!("adpcm 仍然能力外"),
+    // IMA ADPCM 自 C-53 起支持 4-bit；3-bit 仍在能力外。
+    let e = match open(wav(fmt_pcm(0x11, 1, 8000, 3, 256), vec![0u8; 256])) {
+        Ok(_) => panic!("3-bit adpcm 仍然能力外"),
         Err(e) => e,
     };
     assert_eq!(e, DecodeError::Unsupported);
