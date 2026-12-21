@@ -43,7 +43,18 @@ echo "[gate] n7.1 decode_ref 解码参考"
     exit 1
 }
 
-cargo run -q -p audiodec --example pcmf32 -- "$EVID/he.mp4" >"$tmp/ours.f32" 2>"$tmp/ours.log"
+echo "[gate] cargo build pcmf32"
+if ! cargo build -q -p audiodec --example pcmf32 2>"$tmp/build.log"; then
+    echo "FAIL HARD cargo_build: pcmf32 构建失败：" >&2
+    cat "$tmp/build.log" >&2
+    exit 1
+fi
+
+if ! ./target/debug/examples/pcmf32 "$EVID/he.mp4" >"$tmp/ours.f32" 2>"$tmp/ours.log"; then
+    echo "FAIL HARD pcmf32: 本库解码 he.mp4 失败：" >&2
+    cat "$tmp/ours.log" >&2
+    exit 1
+fi
 
 if ! grep -qx "MP4: 44100 Hz / 2 ch / 32 bit" "$tmp/ours.log"; then
     echo "FAIL HARD rate_channels: pcmf32 报告与样本清单（44100 Hz / 2 ch）不符：" >&2

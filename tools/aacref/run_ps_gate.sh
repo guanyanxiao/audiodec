@@ -31,7 +31,11 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-cargo build -q -p audiodec --example pcmf32
+if ! cargo build -q -p audiodec --example pcmf32 2>"$tmp/build.log"; then
+    echo "FAIL HARD cargo_build: pcmf32 构建失败：" >&2
+    cat "$tmp/build.log" >&2
+    exit 1
+fi
 
 for idx in 1 2 3 4; do
     if [ "$idx" = 1 ]; then
