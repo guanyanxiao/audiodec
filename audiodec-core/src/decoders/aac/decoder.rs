@@ -393,6 +393,9 @@ impl AacDecoder {
     fn parse_open(&mut self) -> Result<(), DecodeError> {
         self.pull(LEAD_IN_SCAN)?;
         self.latm = None;
+        // 重开/回退重解析时清掉上一轮的 SBR 标称帧长与翻倍标记，否则 restart 后采样率不再翻倍。
+        self.nominal_samples = FRAME_SAMPLES;
+        self.sbr_rate_applied = false;
         self.container = if self.buf.get(..2).is_some_and(|b| latm::is_sync(b, 0)) {
             Container::Latm
         } else {
@@ -726,4 +729,30 @@ fn align_bits(src: &[u8], bit: usize, len: usize, dst: &mut Vec<u8>) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BytesSource;
+
+    const LC_22K: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/aac/aac_22050_1_64k.aac"
+    ));
+
+    #[test]
+    fn restart_clears_sbr_rate_state() {
+        let mut dec = AacDecoder::new();
+        assert!(dec
+            .open(Box::new(BytesSource::new(LC_22K.to_vec().into())))
+            .is_ok());
+        // 模拟上一轮流为 HE-AAC：采样率已翻倍、标称帧长 2048。
+        dec.nominal_samples = SBR_FRAME_SAMPLES;
+        dec.sbr_rate_applied = true;
+        assert!(dec.restart().is_ok());
+        assert_eq!(dec.fmt.sample_rate, 22050);
+        assert_eq!(dec.nominal_samples, FRAME_SAMPLES);
+        assert!(!dec.sbr_rate_applied);
+    }
 }
