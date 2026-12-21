@@ -9,26 +9,39 @@ EVID="${1:-/tmp/c51-evidence}"
 WORK="${2:-${AACREF_DIR:-/tmp/aacref}}"
 cd "$ROOT"
 
-if [ ! -f "$EVID/he.mp4" ]; then
-    bash tools/evidence/fetch_c51.sh "$EVID"
-fi
-(cd "$EVID" && sha256sum -c "$ROOT/tools/evidence/c51.sha256" >/dev/null)
-
-if [ ! -x "$WORK/decode_ref" ]; then
-    bash tools/aacref/build_ffmpeg.sh "$WORK"
-fi
-
 command -v ffmpeg >/dev/null || {
     echo "FAIL HARD ffmpeg: 需要 ffmpeg CLI 无损抽 ADTS（-c:a copy -f adts）" >&2
     exit 1
 }
 
+if [ ! -f "$EVID/he.mp4" ]; then
+    bash tools/evidence/fetch_c51.sh "$EVID"
+fi
+echo "[gate] sha256 校验"
+(cd "$EVID" && sha256sum -c "$ROOT/tools/evidence/c51.sha256") || {
+    echo "FAIL HARD sha256: 证据文件校验失败" >&2
+    exit 1
+}
+
+if [ ! -x "$WORK/decode_ref" ]; then
+    echo "[gate] 构建 n7.1 decode_ref"
+    bash tools/aacref/build_ffmpeg.sh "$WORK"
+fi
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # decode_ref 只带 ADTS demuxer：用 ffmpeg 无损抽音轨（不重编码），再交给 n7.1 参考解码器。
-ffmpeg -v error -y -i "$EVID/he.mp4" -c:a copy -f adts "$tmp/he.aac"
-"$WORK/decode_ref" "$tmp/he.aac" "$tmp/ref.f32" 2>/dev/null
+echo "[gate] ffmpeg 无损抽 ADTS"
+ffmpeg -v error -y -i "$EVID/he.mp4" -c:a copy -f adts "$tmp/he.aac" || {
+    echo "FAIL HARD ffmpeg_extract: 无法从 he.mp4 无损抽 ADTS" >&2
+    exit 1
+}
+echo "[gate] n7.1 decode_ref 解码参考"
+"$WORK/decode_ref" "$tmp/he.aac" "$tmp/ref.f32" || {
+    echo "FAIL HARD decode_ref: n7.1 参考解码失败" >&2
+    exit 1
+}
 
 cargo run -q -p audiodec --example pcmf32 -- "$EVID/he.mp4" >"$tmp/ours.f32" 2>"$tmp/ours.log"
 
