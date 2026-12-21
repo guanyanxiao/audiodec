@@ -865,6 +865,42 @@ fn aac_lc_22k_with_timescale_44k_is_not_rejected() {
 }
 
 #[test]
+fn asc_sync_extension_ps_present_is_rejected_at_open() {
+    // 09 C-51 v4：syncExt 0x548 + psPresentFlag=1（同 File4 的 ASC 0x13 88 56 e5 a5 48 80）open 期拒收。
+    let asc = vec![0x13u8, 0x88, 0x56, 0xE5, 0xA5, 0x48, 0x80];
+    let spec = Spec {
+        sizes: vec![16, 16],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        asc_override: Some(asc),
+        ..Spec::default()
+    };
+    let data = build_mp4(&spec);
+    let mut dec = Mp4AacDecoder::new();
+    assert_eq!(
+        dec.open(Box::new(bytes(&data))).unwrap_err(),
+        DecodeError::HeAacUnsupported
+    );
+}
+
+#[test]
+fn asc_sync_extension_ps_not_present_is_accepted() {
+    // 同 ASC 但 psPresentFlag=0：仅 SBR 信令，open 不因 PS 拒收。
+    let asc = vec![0x13u8, 0x88, 0x56, 0xE5, 0xA5, 0x48, 0x00];
+    let spec = Spec {
+        sizes: vec![16, 16],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        asc_override: Some(asc),
+        ..Spec::default()
+    };
+    let data = build_mp4(&spec);
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(&data)))
+        .expect("psPresent=0 不得因 PS 拒收");
+}
+
+#[test]
 fn asc_sync_extension_sbr_opens_with_doubled_rate() {
     // 09 C-51 v4：syncExt 0x2B7 → extAOT=5 → sbrPresent=1 在 open 期接受（SBR 解码），
     // 标称采样率按 2× 核心率给出（此处 sfi=4 → 44,100 核心 → 88,200）。

@@ -810,7 +810,12 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
     // 配置层信令（09 C-51 v4 §四 #4/#5）：GASpecificConfig 之后的 syncExtensionType
     // 0x2B7 → extensionAudioObjectType=5 → sbrPresentFlag=1（PS 的 0x548 跟在 sbrPresent=1 之后）。
     // 此处只记标志：probe 仍报 MP4，`Mp4AudioTrack::build`（open 期）才拒。
-    let sbr_signaled = asc_sync_ext_signals_sbr(&mut br);
+    let mut ps_signaled = false;
+    let sbr_signaled = asc_sync_ext_signals_sbr(&mut br, &mut ps_signaled);
+    if ps_signaled {
+        // syncExt 0x548 + psPresentFlag=1：HE-AACv2，open 期拒收（09 C-51 v4 §四 #5；暂与 SBR 同变体，三档 1.3.0 拆）。
+        return Err(DecodeError::HeAacUnsupported);
+    }
     Ok(Mp4Codec::AacLc(AacLcConfig {
         sample_rate,
         sampling_index,
@@ -822,14 +827,24 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
 /// ASC 配置层 SBR 信令：`syncExtensionType == 0x2B7` 且 `extensionAudioObjectType == 5`
 /// 且 `sbrPresentFlag == 1`（其后若跟 `0x548` + `psPresentFlag=1` 同属此类；PS 在 SBR 之后）。
 /// 位不够读即视为无该信令，不升级成错误。
-fn asc_sync_ext_signals_sbr(br: &mut BitReader<'_>) -> bool {
+fn asc_sync_ext_signals_sbr(br: &mut BitReader<'_>, ps_signaled: &mut bool) -> bool {
     if br.read(11) != Ok(0x2B7) {
         return false;
     }
     if br.read(5) != Ok(5) {
         return false;
     }
-    br.read(1) == Ok(1)
+    if br.read(1) != Ok(1) {
+        return false;
+    }
+    // sbrPresentFlag=1 后跟 4 位 extensionSamplingFrequencyIndex；其后可选 0x548 + psPresentFlag。
+    if br.read(4).is_err() {
+        return true;
+    }
+    if br.read(11) == Ok(0x548) && br.read(1) == Ok(1) {
+        *ps_signaled = true;
+    }
+    true
 }
 
 /// ALAC magic cookie（24 字节大端）。
