@@ -883,14 +883,10 @@ fn asc_sync_extension_ps_present_is_accepted_at_open() {
 }
 
 #[test]
-fn asc_explicit_he_aac_profiles_map_to_three_tier_errors() {
-    // 1.4.0 口径：AOT=5（显式 SBR）仍 → he_aac_sbr_unsupported；AOT=1（Main）→
-    // aac_profile_unsupported；AOT=29（PS）改为解析内嵌 LC 配置并接受。
-    let cases = [
-        (vec![0x2Bu8, 0x88], DecodeError::HeAacSbrUnsupported),
-        (vec![0x0Bu8, 0x88], DecodeError::AacProfileUnsupported),
-    ];
-    for (asc, want) in cases {
+fn asc_unsupported_profiles_stay_aac_profile_unsupported() {
+    // 1.6.0 口径：AOT=5（显式 SBR）与 AOT=29（PS）已进入配置解析；Main/SSR/扩展 AOT 仍拒。
+    let cases = [vec![0x0Bu8, 0x88], vec![0xF8u8, 0x00]];
+    for asc in cases {
         let spec = Spec {
             sizes: vec![16, 16],
             chunks: vec![2],
@@ -900,27 +896,40 @@ fn asc_explicit_he_aac_profiles_map_to_three_tier_errors() {
         };
         let data = build_mp4(&spec);
         let mut dec = Mp4AacDecoder::new();
+        let want = DecodeError::AacProfileUnsupported;
         assert_eq!(
             dec.open(Box::new(bytes(&data))).unwrap_err(),
             want,
             "ASC {asc:02X?}"
         );
-        assert_eq!(
-            want.as_str(),
-            match want {
-                DecodeError::HeAacSbrUnsupported => "he_aac_sbr_unsupported",
-                DecodeError::AacProfileUnsupported => "aac_profile_unsupported",
-                _ => unreachable!(),
-            }
-        );
+        assert_eq!(want.as_str(), "aac_profile_unsupported");
     }
 }
 
 #[test]
+fn asc_explicit_aot5_sbr_opens_with_doubled_rate() {
+    // ISO 位序：AOT=5(00101) core_sfi=7(22050) ch=2 ext_sfi=4(44100) nested LC(00010) flags 000。
+    let asc = vec![0x2Bu8, 0x92, 0x08, 0x00];
+    let spec = Spec {
+        sizes: vec![16, 16],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        asc_override: Some(asc),
+        ..Spec::default()
+    };
+    let data = build_mp4(&spec);
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(&data)))
+        .expect("AOT=5 显式 SBR 配置必须被接受");
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+}
+
+#[test]
 fn asc_explicit_aot29_parses_nested_lc_and_opens() {
-    // AOT=29(11101) ext_sfi=4(0100) → nested AOT=2(00010) core sfi=4(0100) ch=1(0001) flags 000
-    // = 11101010000010010000010000000000 → EA 09 04 00
-    let asc = vec![0xEAu8, 0x09, 0x04, 0x00];
+    // ISO 位序：AOT=29(11101) core_sfi=7(22050) ch=1 ext_sfi=4(44100) nested LC(00010) flags 000
+    // = 11101011 10001010 00001000 00000000 -> EB 8A 08 00
+    let asc = vec![0xEBu8, 0x8A, 0x08, 0x00];
     let spec = Spec {
         sizes: vec![16, 16],
         chunks: vec![2],
@@ -932,12 +941,14 @@ fn asc_explicit_aot29_parses_nested_lc_and_opens() {
     let mut dec = Mp4AacDecoder::new();
     dec.open(Box::new(bytes(&data)))
         .expect("AOT=29 内嵌 LC 配置必须被接受");
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
 }
 
 #[test]
 fn asc_explicit_aot29_with_nested_non_lc_is_rejected() {
-    // AOT=29(11101) ext_sfi=4(0100) → nested AOT=5(00101)：只接受内嵌 LC(AOT=2)。
-    let asc = vec![0xEAu8, 0x15, 0x00, 0x00];
+    // AOT=29 core_sfi=7 ch=1 ext_sfi=4 nested AOT=1（非 LC）：只接受内嵌 LC(AOT=2)。
+    let asc = vec![0xEBu8, 0x8A, 0x04, 0x00];
     let spec = Spec {
         sizes: vec![16, 16],
         chunks: vec![2],

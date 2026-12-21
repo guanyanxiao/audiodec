@@ -79,9 +79,11 @@ pub struct AacLcConfig {
     pub sampling_index: u8,
     /// 声道配置（1/2）。
     pub channels: u8,
-    /// ASC 配置层带 SBR 信令（syncExt 0x2B7 → AOT 5 → sbrPresentFlag=1，09 C-51 v4）。
-    /// 探测层不看它（probe 仍报 MP4），`open` 期据此拒收。
+    /// ASC 配置层带 SBR 信令（AOT=5/29 或 syncExt 0x2B7 → sbrPresentFlag=1）。
+    /// 探测层不看它（probe 仍报 MP4），`open` 期据此输出 2× 采样率。
     pub sbr_signaled: bool,
+    /// ASC 配置层带 PS 信令（AOT=29 或 syncExt 0x548 → psPresentFlag=1）。
+    pub ps_signaled: bool,
 }
 
 /// 样本在文件与合成流里的位置。
@@ -772,40 +774,18 @@ fn scan_descs(
     Ok(())
 }
 
-/// `AudioSpecificConfig`：LC 核心（AOT=2），以及 AOT=29（HE-AACv2：外层扩展采样率 +
-/// 内嵌 LC 核心配置，PS 由 AOT 显式信令）。AOT=5 维持 `he_aac_sbr_unsupported`；
-/// 其他 AOT（Main/SSR/LTP 等）仍 `aac_profile_unsupported`。`frameLengthFlag==0`，
-/// `channel_config ∈ {1,2}`（AOT=29 时为内嵌核心声道数，通常是 1）。
+/// `AudioSpecificConfig`（ISO/IEC 14496-3）：LC 核心（AOT=2）、显式 SBR（AOT=5）与
+/// HE-AACv2（AOT=29）。核心采样率/声道配置在前，AOT=5/29 随后读扩展采样率与内嵌 LC AOT。
+/// `frameLengthFlag==0`、`channel_config ∈ {1,2}`；其他 AOT 仍 `aac_profile_unsupported`。
 fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
     let mut br = BitReader::new(asc);
     let object_type = br.read(5)? as u8;
     if object_type == 31 {
         return Err(DecodeError::AacProfileUnsupported);
     }
-    if object_type == 5 {
-        // 显式 SBR 配置（AOT=5）：当前 SBR 仅走 LC 核心 + syncExt/带内路径（09 C-51 v4 §五）。
-        return Err(DecodeError::HeAacSbrUnsupported);
-    }
-    if object_type == 29 {
-        // HE-AACv2（AOT=29）：extensionSamplingFrequencyIndex（4 位；15 → 24 位显式率），
-        // 然后内嵌核心 audioObjectType（应为 2=LC），再走 GASpecificConfig。
-        if br.read(4)? == 15 {
-            br.read(24)?;
-        }
-        let nested = br.read(5)? as u8;
-        if nested != 2 {
-            return Err(DecodeError::AacProfileUnsupported);
-        }
-        return parse_ga_lc_tail(&mut br, true);
-    }
-    if object_type != 2 {
+    if !matches!(object_type, 2 | 5 | 29) {
         return Err(DecodeError::AacProfileUnsupported);
     }
-    parse_ga_lc_tail(&mut br, false)
-}
-
-/// GASpecificConfig（LC 核心）：采样率索引/声道配置/三个 flag，随后可选 syncExt。
-fn parse_ga_lc_tail(br: &mut BitReader<'_>, force_sbr: bool) -> Result<Mp4Codec, DecodeError> {
     let sampling_index = br.read(4)? as u8;
     let sample_rate = SAMPLE_RATES
         .get(usize::from(sampling_index))
@@ -814,6 +794,25 @@ fn parse_ga_lc_tail(br: &mut BitReader<'_>, force_sbr: bool) -> Result<Mp4Codec,
     let channels = br.read(4)? as u8;
     if channels != 1 && channels != 2 {
         return Err(DecodeError::Unsupported);
+    }
+    let mut sbr_signaled = false;
+    let mut ps_signaled = false;
+    if object_type == 5 || object_type == 29 {
+        let ext_index = br.read(4)? as u8;
+        let ext_rate = SAMPLE_RATES
+            .get(usize::from(ext_index))
+            .copied()
+            .ok_or(DecodeError::Unsupported)?;
+        if ext_rate != sample_rate.saturating_mul(2) {
+            // 当前 SBR 上采样恒为 2×；扩展率不匹配不做猜测。
+            return Err(DecodeError::Unsupported);
+        }
+        let nested = br.read(5)? as u8;
+        if nested != 2 {
+            return Err(DecodeError::AacProfileUnsupported);
+        }
+        sbr_signaled = true;
+        ps_signaled = object_type == 29;
     }
     if br.read(1)? != 0 {
         // frameLengthFlag == 1：960 样点帧，本库所有表按 1024 标定。
@@ -827,17 +826,17 @@ fn parse_ga_lc_tail(br: &mut BitReader<'_>, force_sbr: bool) -> Result<Mp4Codec,
         // extensionFlag == 1。
         return Err(DecodeError::Unsupported);
     }
-    // 配置层信令（09 C-51 v4 §四 #4/#5）：GASpecificConfig 之后的 syncExtensionType
-    // 0x2B7 → extensionAudioObjectType=5 → sbrPresentFlag=1；0x548 + psPresent=1 同属 PS 信令。
-    // 1.4.0 起 PS 正常解码：配置层只记 SBR 是否显式（决定链路采样率），不再据此拒收。
-    let mut ps_signaled = false;
-    let sync_sbr = asc_sync_ext_signals_sbr(br, &mut ps_signaled);
-    let sbr_signaled = force_sbr || sync_sbr;
+    if object_type == 2 {
+        // 配置层信令（09 C-51 v4 §四 #4/#5）：GASpecificConfig 之后的 syncExtensionType
+        // 0x2B7 → extensionAudioObjectType=5 → sbrPresentFlag=1；0x548 + psPresent=1 同属 PS 信令。
+        sbr_signaled = asc_sync_ext_signals_sbr(&mut br, &mut ps_signaled);
+    }
     Ok(Mp4Codec::AacLc(AacLcConfig {
         sample_rate,
         sampling_index,
         channels,
         sbr_signaled,
+        ps_signaled,
     }))
 }
 

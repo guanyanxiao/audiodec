@@ -445,6 +445,23 @@ impl AacDecoder {
         Ok(())
     }
 
+    /// 显式配置注入：MP4 的 AOT=5/29 与 syncExt 信令在 `open` 期锁定输出规格，
+    /// 后续首帧即使没带可预扫的 SBR 扩展也不会把核心率/声道当成最终值。
+    pub(crate) fn apply_explicit_sbr(&mut self, output_rate: u32, force_ps: bool) {
+        if self.dec.is_none() {
+            return;
+        }
+        self.fmt.sample_rate = output_rate;
+        self.nominal_samples = SBR_FRAME_SAMPLES;
+        self.sbr_rate_applied = true;
+        if force_ps || self.fmt.channels == 1 {
+            self.fmt.channels = 2;
+            if let Some(dec) = self.dec.as_mut() {
+                dec.set_ps_mode();
+            }
+        }
+    }
+
     /// 首帧预扫（09 C-51 v4 方案 (a)）：零信令流（ADTS 无 ASC，或 MP4 的 ASC 无 AOT=5/29、
     /// 无 syncExt 0x2B7/0x548）在 `open` 末尾做一次 best-effort 提前拒收——复用现成 LC
     /// 首帧解析，看 `fill_element` 是否带 `EXT_SBR_DATA`(0x0D)/`EXT_SBR_DATA_CRC`(0x0E)。
@@ -455,12 +472,28 @@ impl AacDecoder {
         let Ok(Some(frame)) = self.peek_frame() else {
             return Ok(());
         };
-        if frame.payload_bit % 8 != 0 || frame.payload_len == 0 {
+        if frame.payload_len == 0 {
             return Ok(());
         }
-        let at = frame.payload_bit / 8;
-        let Some(payload) = self.buf.get(at..at + frame.payload_len) else {
-            return Ok(());
+        // LATM 的 PayloadMux 不做字节对齐（09 C-48）；先按位搬进临时缓冲再复用 LC 解析。
+        let mut aligned = Vec::new();
+        let payload: &[u8] = if frame.payload_bit.is_multiple_of(8) {
+            let at = frame.payload_bit / 8;
+            let Some(payload) = self.buf.get(at..at + frame.payload_len) else {
+                return Ok(());
+            };
+            payload
+        } else {
+            let Some(src) = self.buf.get(..self.filled) else {
+                return Ok(());
+            };
+            if align_bits(src, frame.payload_bit, frame.payload_len, &mut aligned).is_err() {
+                return Ok(());
+            }
+            let Some(payload) = aligned.get(..frame.payload_len) else {
+                return Ok(());
+            };
+            payload
         };
         let mut scratch = Vec::with_capacity(8);
         if ics::parse_block_into(payload, sampling_index, &mut scratch).is_err() {
@@ -510,6 +543,7 @@ impl AacDecoder {
         let limit = buf.len().min(LEAD_IN_SCAN);
         let mut found = None;
         let mut saw_sync = false;
+        let mut profile_unsupported = false;
         for at in 0..limit {
             let Some(rest) = buf.get(at..) else {
                 break;
@@ -524,8 +558,13 @@ impl AacDecoder {
             let Some(body) = rest.get(latm::HEADER_LEN..hdr.frame_len) else {
                 continue;
             };
-            let Ok(el) = latm::parse_audio_mux_element(body, None) else {
-                continue;
+            let el = match latm::parse_audio_mux_element(body, None) {
+                Ok(el) => el,
+                Err(DecodeError::AacProfileUnsupported) => {
+                    profile_unsupported = true;
+                    continue;
+                }
+                Err(_) => continue,
             };
             if let Some(cfg) = el.config {
                 found = Some((at, cfg));
@@ -533,14 +572,16 @@ impl AacDecoder {
             }
         }
         // 有同步字但凑不出可用配置 = 是这个容器、但用了本库不支持的形态（如多节目）。
-        let (start, cfg) = found.ok_or(if saw_sync {
+        let (start, cfg) = found.ok_or(if profile_unsupported {
+            DecodeError::AacProfileUnsupported
+        } else if saw_sync {
             DecodeError::Unsupported
         } else {
             DecodeError::NotAac
         })?;
         self.consume(start);
         self.latm = Some(cfg);
-        self.fmt = PcmFormat {
+        let mut fmt = PcmFormat {
             sample_rate: cfg.sample_rate,
             channels: cfg.channel_config,
             bits_per_sample: 32,
@@ -548,14 +589,28 @@ impl AacDecoder {
             sample_format: SampleFormat::Float,
             channel_mask: None,
         };
+        let mut dec = FrameDecoder::new(cfg.sampling_index);
+        if cfg.sbr_signaled {
+            // ASC 显式 AOT=5/29：输出规格在 open 期就位，避免首帧先按 LC 输出再跳变。
+            fmt.sample_rate = cfg.sample_rate.saturating_mul(2);
+            if cfg.ps_signaled || cfg.channel_config == 1 {
+                // 与预扫口径一致：单声道核心 + SBR 按 HE-AACv2（PS）输出 2 声道。
+                fmt.channels = 2;
+                dec.set_ps_mode();
+            }
+            self.nominal_samples = SBR_FRAME_SAMPLES;
+            self.sbr_rate_applied = true;
+        }
+        self.fmt = fmt;
         if self.shift.capacity() < latm::MAX_PAYLOAD {
             self.shift = vec![0u8; latm::MAX_PAYLOAD];
         }
-        self.dec = Some(FrameDecoder::new(cfg.sampling_index));
+        self.dec = Some(dec);
         self.frame_start = 0;
         self.frame_frames = 0;
         self.cursor = 0;
         self.pos = 0;
+        self.prescan_first_frame(cfg.sampling_index)?;
         Ok(())
     }
 

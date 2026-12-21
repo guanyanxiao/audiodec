@@ -125,6 +125,16 @@ impl Mp4AacSource {
         self.track.total_frames()
     }
 
+    /// ASC 是否有显式 SBR/PS 信令（用于把配置注入解码器，避免首帧规格跳变）。
+    fn explicit_he_aac(&self) -> (bool, bool) {
+        let AacLcConfig {
+            sbr_signaled,
+            ps_signaled,
+            ..
+        } = self.config;
+        (sbr_signaled, ps_signaled)
+    }
+
     /// 头部需丢弃的帧数（`elst.media_time`）。
     pub fn priming_frames(&self) -> u64 {
         self.track.priming_frames()
@@ -480,7 +490,15 @@ impl Decoder for Mp4AacDecoder {
         let mut trim = src.priming_frames();
         let mut total = src.total_frames();
         let track_rate = src.track_sample_rate();
+        let (sbr_signaled, ps_signaled) = src.explicit_he_aac();
         self.inner.open(Box::new(src))?;
+        if sbr_signaled {
+            // 显式 AOT=5/29 或 syncExt：输出规格在 open 期落定（与 LATM 口径一致）。
+            self.inner.apply_explicit_sbr(
+                track_rate,
+                ps_signaled || { self.inner.get_pcm_format().channels == 1 },
+            );
+        }
         let fmt = self.inner.get_pcm_format();
         let channels = usize::from(fmt.channels);
         // 零信令隐含 SBR/PS（如 File2：ASC 无 0x2B7，mdhd timescale=核心率 22050）：

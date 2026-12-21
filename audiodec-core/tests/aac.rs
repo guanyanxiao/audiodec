@@ -1850,3 +1850,189 @@ fn latm_multi_program_rejected() {
         .err();
     assert_eq!(err, Some(DecodeError::Unsupported));
 }
+
+// ---- 1.6.0：LATM/LOAS 的显式 SBR/PS（AOT=5/29）与零信令首帧预扫 ----
+
+const HE_MP4: &[u8] = include_bytes!("data/mp4/he.mp4");
+
+/// 写一个带指定 AOT 的 StreamMuxConfig（单节目单层 CBR）。
+fn put_config_aot(
+    w: &mut BitWriter,
+    audio_object_type: u8,
+    sampling_index: u8,
+    channel_config: u8,
+    ext_sampling_index: u8,
+    nested_aot: u8,
+) {
+    w.write(0, 1); // useSameStreamMux
+    w.write(0, 1); // audioMuxVersion
+    w.write(1, 1); // allStreamsSameTimeFraming
+    w.write(0, 6); // numSubFrames
+    w.write(0, 4); // numProgram
+    w.write(0, 3); // numLayer
+    w.write(u32::from(audio_object_type), 5);
+    w.write(u32::from(sampling_index), 4);
+    w.write(u32::from(channel_config), 4);
+    if audio_object_type == 5 || audio_object_type == 29 {
+        w.write(u32::from(ext_sampling_index), 4);
+        w.write(u32::from(nested_aot), 5);
+    }
+    w.write(0, 1); // frameLengthFlag
+    w.write(0, 1); // dependsOnCoreCoder
+    w.write(0, 1); // extensionFlag
+    w.write(0, 3); // frameLengthType = 0（CBR）
+    w.write(0xFF, 8); // latmBufferFullness
+    w.write(0, 1); // otherDataPresent
+    w.write(0, 1); // crcCheckPresent
+}
+
+/// 把已切好的 AAC 裸帧封装成 LOAS：每 `smc_interval` 帧带一次指定 AOT 的配置。
+fn raw_frames_to_latm(
+    frames: &[Vec<u8>],
+    aot: u8,
+    sampling_index: u8,
+    channel_config: u8,
+    ext_sampling_index: u8,
+    smc_interval: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (n, payload) in frames.iter().enumerate() {
+        let mut w = BitWriter::new();
+        if n % smc_interval == 0 {
+            put_config_aot(
+                &mut w,
+                aot,
+                sampling_index,
+                channel_config,
+                ext_sampling_index,
+                2,
+            );
+        } else {
+            w.write(1, 1); // useSameStreamMux
+        }
+        put_payload_len(&mut w, payload.len());
+        put_bytes_unaligned(&mut w, payload);
+        let body = w.finish();
+        assert!(body.len() < (1 << 13), "帧体超 13 位长度上限");
+        out.push(0x56);
+        out.push(0xE0 | ((body.len() >> 8) as u8 & 0x1F));
+        out.push((body.len() & 0xFF) as u8);
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+/// 从 he.mp4 样本表取前 `count` 个裸 AAC 帧（HE-AAC：22.05k 核心、44.1k 输出、立体声）。
+fn he_mp4_raw_frames(count: u32) -> Vec<Vec<u8>> {
+    let mut src = BytesSource::new(std::sync::Arc::from(HE_MP4));
+    let track = audiodec_core::decoders::mp4::parse(&mut src).expect("he.mp4 parse");
+    (0..count.min(track.sample_count()))
+        .map(|i| {
+            let loc = track.sample_loc(i).expect("sample_loc");
+            let at = loc.phys as usize;
+            HE_MP4[at..at + loc.size as usize].to_vec()
+        })
+        .collect()
+}
+
+fn read_f32_exact(dec: &mut impl Decoder, frames: usize, channels: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; frames * channels];
+    let mut got = 0usize;
+    while got < out.len() {
+        let n = dec.read_f32(&mut out[got..]).expect("read_f32");
+        assert!(n > 0, "提前 EOF");
+        got += n;
+    }
+    out
+}
+
+#[test]
+fn latm_he_aac_aot5_explicit_decodes_like_mp4() {
+    let frames = he_mp4_raw_frames(32);
+    let latm = raw_frames_to_latm(&frames, 5, 7, 2, 4, 20);
+    let mut dec = open_aac(&latm);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    let got = read_f32_exact(&mut dec, 4096, 2);
+
+    let mut mp4 = audiodec_core::Mp4AacDecoder::new();
+    mp4.open(Box::new(BytesSource::new(std::sync::Arc::from(HE_MP4))))
+        .expect("he.mp4 open");
+    let want = read_f32_exact(&mut mp4, 4096, 2);
+    let max_diff = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-5,
+        "AOT=5 LATM 与 MP4 解码偏差过大: {max_diff}"
+    );
+}
+
+#[test]
+fn latm_zero_signaling_sbr_prescan_doubles_rate() {
+    // 配置写 LC 22,050 Hz / 2ch，但首帧带内 SBR；open 预扫必须识别非对齐 LATM payload。
+    let frames = he_mp4_raw_frames(4);
+    let latm = raw_frames_to_latm(&frames, 2, 7, 2, 4, 20);
+    let mut dec = open_aac(&latm);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    let got = read_f32_exact(&mut dec, 2048, 2);
+    assert!(got.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn latm_explicit_aot29_sets_ps_output_format_at_open() {
+    // AOT=29：核心 22,050 Hz / 单声道，显式 PS → 输出 44,100 Hz / 2ch。
+    let mut w = BitWriter::new();
+    put_config_aot(&mut w, 29, 7, 1, 4, 2);
+    put_payload_len(&mut w, 0);
+    let body = w.finish();
+    let mut stream = vec![
+        0x56,
+        0xE0 | ((body.len() >> 8) as u8 & 0x1F),
+        (body.len() & 0xFF) as u8,
+    ];
+    stream.extend_from_slice(&body);
+    let dec = open_aac(&stream);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+}
+
+#[test]
+fn latm_he_aac_backward_seek_keeps_format_and_samples() {
+    let frames = he_mp4_raw_frames(32);
+    let latm = raw_frames_to_latm(&frames, 5, 7, 2, 4, 20);
+    let mut dec = open_aac(&latm);
+    let seq = read_f32_exact(&mut dec, 4096, 2);
+    assert_eq!(dec.seek(100).expect("backward seek"), 100);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    let after = read_f32_exact(&mut dec, 1000, 2);
+    let max_diff = after
+        .iter()
+        .zip(&seq[100 * 2..1100 * 2])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-5, "回退 seek 后与顺序解码不一致: {max_diff}");
+}
+
+#[test]
+fn latm_explicit_he_aac_nested_non_lc_is_profile_unsupported() {
+    let mut w = BitWriter::new();
+    put_config_aot(&mut w, 29, 7, 1, 4, 1); // nested AOT = 1（非 LC）
+    put_payload_len(&mut w, 0);
+    let body = w.finish();
+    let mut stream = vec![
+        0x56,
+        0xE0 | ((body.len() >> 8) as u8 & 0x1F),
+        (body.len() & 0xFF) as u8,
+    ];
+    stream.extend_from_slice(&body);
+    let mut dec = AacDecoder::new();
+    let err = dec
+        .open(Box::new(BytesSource::new(std::sync::Arc::from(stream))))
+        .err();
+    assert_eq!(err, Some(DecodeError::AacProfileUnsupported));
+}

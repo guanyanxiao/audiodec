@@ -64,14 +64,18 @@ pub fn parse_header(buf: &[u8]) -> Result<LoasHeader, DecodeError> {
 /// 从 StreamMuxConfig 读到的编码配置（等价于 ASC 的定长前缀）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxConfig {
-    /// `audioObjectType`（只可能是 2 = LC）。
+    /// 核心 `audioObjectType`（只可能是 2 = LC）。
     pub object_type: u8,
-    /// 采样率索引（0..=12）。
+    /// 核心采样率索引（0..=12）。
     pub sampling_index: u8,
-    /// 采样率（Hz）。
+    /// 核心采样率（Hz）。
     pub sample_rate: u32,
-    /// 声道配置（1 或 2）。
+    /// 核心声道配置（1 或 2）。
     pub channel_config: u8,
+    /// ASC 显式 SBR 信令（AOT=5 / 29）。
+    pub sbr_signaled: bool,
+    /// ASC 显式 PS 信令（AOT=29）。
+    pub ps_signaled: bool,
 }
 
 /// 一帧 `AudioMuxElement` 的解析结果。
@@ -170,15 +174,14 @@ fn parse_stream_mux_config(br: &mut BitReader<'_>) -> Result<MuxConfig, DecodeEr
     Ok(config)
 }
 
-/// `AudioSpecificConfig()` 的定长前缀 + AAC-LC 的 `GASpecificConfig`。
+/// `AudioSpecificConfig()` 的定长前缀 + `GASpecificConfig`（LC 核心；1.6.0 起接 AOT=5/29）。
 fn parse_audio_specific_config(br: &mut BitReader<'_>) -> Result<MuxConfig, DecodeError> {
     let object_type = br.read(5)? as u8;
     if object_type == 31 {
         // 31 = 6 位扩展 object type，必然是 LC 以外的东西。
         return Err(DecodeError::AacProfileUnsupported);
     }
-    if object_type != 2 {
-        // 只做 LC（07 第五编），Main/SSR/LTP/SBR/USAC 一律拒绝。
+    if !matches!(object_type, 2 | 5 | 29) {
         return Err(DecodeError::AacProfileUnsupported);
     }
     let sampling_index = br.read(4)? as u8;
@@ -195,6 +198,28 @@ fn parse_audio_specific_config(br: &mut BitReader<'_>) -> Result<MuxConfig, Deco
         // 0 = 由 PCE 描述；3..7 是多声道布局。
         return Err(DecodeError::Unsupported);
     }
+    let (sbr_signaled, ps_signaled) = if object_type == 2 {
+        (false, false)
+    } else {
+        // ISO/IEC 14496-3 1.7.3：AOT=5/29 在核心采样率/声道配置之后读扩展采样率与内嵌 AOT。
+        let ext_index = br.read(4)? as u8;
+        if ext_index > 12 {
+            return Err(DecodeError::Unsupported);
+        }
+        let ext_rate = SAMPLE_RATES
+            .get(usize::from(ext_index))
+            .copied()
+            .ok_or(DecodeError::InvalidData)?;
+        if ext_rate != sample_rate.saturating_mul(2) {
+            // 当前 SBR 上采样恒为 2×；扩展率不匹配不做猜测。
+            return Err(DecodeError::Unsupported);
+        }
+        let nested = br.read(5)? as u8;
+        if nested != 2 {
+            return Err(DecodeError::AacProfileUnsupported);
+        }
+        (true, object_type == 29)
+    };
     // GASpecificConfig：三个开关都必须为 0。
     if br.read(1)? != 0 {
         // frameLengthFlag == 1：960 样点帧，本库所有表都按 1024 标定。
@@ -209,9 +234,11 @@ fn parse_audio_specific_config(br: &mut BitReader<'_>) -> Result<MuxConfig, Deco
         return Err(DecodeError::Unsupported);
     }
     Ok(MuxConfig {
-        object_type,
+        object_type: 2,
         sampling_index,
         sample_rate,
         channel_config,
+        sbr_signaled,
+        ps_signaled,
     })
 }
