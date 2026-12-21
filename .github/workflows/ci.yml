@@ -218,6 +218,8 @@ jobs:
           key: aacref-n7.1-${{ hashFiles('tools/aacref/build_ffmpeg.sh') }}
       - name: ensure numpy
         run: python3 -c "import numpy" 2>/dev/null || python3 -m pip install --quiet --break-system-packages numpy
+      - name: install ffmpeg (lossless ADTS extract)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: fetch c51 evidence
         run: bash tools/evidence/fetch_c51.sh /tmp/c51-evidence
       - name: build reference and run SBR gate v4
