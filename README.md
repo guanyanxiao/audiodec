@@ -2,7 +2,7 @@
 
 纯解码音频库：**探测格式 → 解码 PCM → 提供位置/seek**。Rust core + 手写 C ABI，不做播放、渲染、重采样、封装解析。
 
-**当前版本：1.6.0**（C-54：**LATM/LOAS 与 MP4 的显式 HE-AAC AOT=5/29 配置**接通，LATM 非字节对齐首帧预扫、MP4 AOT=29 标准 ASC 位序修正、显式 SBR/PS 注入；1.5.0：WAV MS/IMA ADPCM 4-bit；1.4.1：HE-AAC 回退 seek 采样率修复；1.4.0：C-51 HE-AAC v2 PS 解码。本地 **269 测试**全绿，CI 19/19 含 `sbr-gate-v4` / `ps-gate-v4`）。
+**当前版本：1.6.0**（C-54：**LATM/LOAS 与 MP4 的显式 HE-AAC AOT=5/29 配置**接通，LATM 非字节对齐首帧预扫、MP4 AOT=29 标准 ASC 位序修正、显式 SBR/PS 注入；1.5.0：WAV MS/IMA ADPCM 4-bit；1.4.1：HE-AAC 回退 seek 采样率修复；1.4.0：C-51 HE-AAC v2 PS 解码。本地 **269 测试**全绿，CI 21/21 含 `sbr-gate-v4` / `ps-gate-v4`）。
 
 **当前状态**：1.6.0 已实现并发布收口；格式探测、解码、seek、MP4/ALAC、WAV ADPCM、HE-AAC SBR/PS 与 LATM/MP4 显式 AOT=5/29 均已接入统一入口与 C ABI。逐版本动机、做法、证据与遗留见 `10-演进史与路线图.md`；文档地图见 `00-立项总纲与文档地图.md`。
 
