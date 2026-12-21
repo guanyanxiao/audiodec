@@ -1,4 +1,4 @@
-# audiodec v1.2.0 使用说明
+# audiodec v1.3.0 使用说明
 
 **一句话：这是一个解码引擎（库），不是播放器。** 它把音频文件解成 PCM，声音要由你自己的程序送去声卡或编码。
 形态和 `libmpg123`、FAAD2、libFLAC 同类：一个动态库 + 一个头文件，Windows 上就是 `.dll` + `.h`。
@@ -24,23 +24,23 @@
 
 ## 一、下载哪个包
 
-> 下表包名与校验命令对应 GitHub Release `v1.2.0` 的 7 个平台 zip（源码 tag `v1.2.0` 推送后由 `release.yml` 自动打出）。
+> 下表包名与校验命令对应 GitHub Release `v1.3.0` 的 7 个平台 zip（源码 tag `v1.3.0` 推送后由 `release.yml` 自动打出）。
 
 | 文件 | 给谁用 | 内容 |
 | --- | --- | --- |
-| `audiodec-1.2.0-win64.zip` | Windows x64（C/C++/C#/Python ctypes） | `audiodec_ffi.dll` + `audiodec_ffi.dll.lib` + 静态库 + `.pdb` + 头文件 |
-| `audiodec-1.2.0-linux-x64.zip` | Linux x86_64 | `libaudiodec_ffi.so` + `.a` + 头文件 |
-| `audiodec-1.2.0-linux-arm64.zip` | Linux ARM64（树莓派 64 位、ARM 服务器） | 同上 |
-| `audiodec-1.2.0-android.zip` | Android（NDK 编译的 JNI 壳） | `jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudiodec_ffi.so` + 头文件 |
-| `audiodec-1.2.0-macos-universal.zip` | macOS（Intel + Apple Silicon 通用） | `libaudiodec_ffi.dylib`（universal）+ `.a` + 头文件 |
-| `audiodec-1.2.0-ios.zip` | iOS | 真机 / 模拟器静态库 `.a` + 头文件（iOS 不允许动态库） |
+| `audiodec-1.3.0-win64.zip` | Windows x64（C/C++/C#/Python ctypes） | `audiodec_ffi.dll` + `audiodec_ffi.dll.lib` + 静态库 + `.pdb` + 头文件 |
+| `audiodec-1.3.0-linux-x64.zip` | Linux x86_64 | `libaudiodec_ffi.so` + `.a` + 头文件 |
+| `audiodec-1.3.0-linux-arm64.zip` | Linux ARM64（树莓派 64 位、ARM 服务器） | 同上 |
+| `audiodec-1.3.0-android.zip` | Android（NDK 编译的 JNI 壳） | `jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudiodec_ffi.so` + 头文件 |
+| `audiodec-1.3.0-macos-universal.zip` | macOS（Intel + Apple Silicon 通用） | `libaudiodec_ffi.dylib`（universal）+ `.a` + 头文件 |
+| `audiodec-1.3.0-ios.zip` | iOS | 真机 / 模拟器静态库 `.a` + 头文件（iOS 不允许动态库） |
 
 每个包旁边都有同名 `.sha256`，下载后可校验：
 
 ```
-Windows : certutil -hashfile audiodec-1.2.0-win64.zip SHA256
-Linux   : sha256sum -c audiodec-1.2.0-linux-x64.zip.sha256
-macOS   : shasum -a 256 -c audiodec-1.2.0-macos-universal.zip.sha256
+Windows : certutil -hashfile audiodec-1.3.0-win64.zip SHA256
+Linux   : sha256sum -c audiodec-1.3.0-linux-x64.zip.sha256
+macOS   : shasum -a 256 -c audiodec-1.3.0-macos-universal.zip.sha256
 ```
 
 所有包内都带：库本体、`audio_decoder.h`、`NOTICE`、`README.txt`（本说明的精简版）。
@@ -143,7 +143,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 - 不重采样、不改声道、不做响度处理；`get_pcm_format` 报的是**源原生格式**。
 - **MP4（v1.2 起）**：探测看到 `ftyp` 且 `moov/stsd` 是 `mp4a` 报 `MP4`、是 `alac` 报 `ALAC`（`audio_decoder_probe` 的枚举追加在末尾，旧序号不变）。`elst` 的 priming 由库内裁掉，交付帧数与其它播放器一致；8 KiB 窗口内够不着 `moov` 的不可 seek 流报 `UNSUPPORTED`。
-- **HE-AAC（v1.2 起拒收；1.3.0 开发中 SBR 已实现）**：`probe` 仍报 `AAC`/`MP4`。HE-AAC v1（SBR）进入 SBR 解码（he.mp4 实测 44.1k/2ch/879,866 帧；对拍整体 SNR 131.38 dB，原 ≥110 dB 草案线通过；门禁 v4 分带阈值/逐样本黄金待落地，T117）；HE-AAC v2（PS）仍 `open`/解码返回 `UNSUPPORTED`，reason 为 `he_aac_ps_unsupported`（1.3.0 起三档：SBR `he_aac_sbr_unsupported` / PS `he_aac_ps_unsupported` / 一般 AAC profile `aac_profile_unsupported`；旧 `he_aac_unsupported` 不再发出）——不要当成"文件坏了"。
+- **HE-AAC（1.3.0 起 SBR 支持；PS 仍拒收）**：`probe` 仍报 `AAC`/`MP4`。HE-AAC v1（SBR）进入 SBR 解码（he.mp4 实测 44.1k/2ch/**879,866 帧**，与 ffmpeg n7.1 参考整体 SNR **131.38 dB**、maxabs 7.75e-7；门禁 v4 已落地：CI `sbr-gate-v4`，核心/A/B/C ≥ 120/110/105/90 dB、能量比 ±0.5 dB）；HE-AAC v2（PS）仍 `open`/解码返回 `UNSUPPORTED`，reason 为 `he_aac_ps_unsupported`（三档：SBR `he_aac_sbr_unsupported` / PS `he_aac_ps_unsupported` / 一般 AAC profile `aac_profile_unsupported`；旧 `he_aac_unsupported` 1.3.0 起不再发出）——不要当成"文件坏了"。
 - 不做整流的 MD5 校验（要两遍解码，与流式/内存预算冲突）。
 - 不可 seek 的流不解析索引：无长度、MP3 的索引帧会作为静音输出、LAME 的 delay/padding 不裁。
 - LAME 扩展的识别判据是“扩展块首字节非 0”，不枚举写入器字符串；已验证 `LAME` / `Lavc` 两种布局。
@@ -187,7 +187,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 ## 七、版本口径
 
-本包与 tag `v1.2.0` 的源码一一对应（包名 `audiodec-1.2.0-*.zip`）。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
+本包与 tag `v1.3.0` 的源码一一对应（包名 `audiodec-1.3.0-*.zip`）。版本号唯一来源是仓库根 `Cargo.toml` 的 `[workspace.package] version`，
 包名、包内说明、程序集版本都从它派生，不在别处另写一份。
 
 工程侧的验收记录（G1–G7 证据、fuzz 账、裁定书）在仓库里：`release-notes/v1.0.0.md`、`09-规范冲突裁定书.md`、`05-已知陷阱与CVE素材库.md`。
