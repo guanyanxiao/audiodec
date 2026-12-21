@@ -178,9 +178,10 @@
   3. 到达目标帧后正常输出，`seek` 返回值 = 目标帧号（帧对齐语义不变）。
 - 附带：`main_data_begin` 大于当前已缓存字节 → 判定为流首/损坏，按 T23 容错。
 
-### T32 SBR/PS 隐式改变输出格式 `[V-类]` `[I]`（新增）
+### T32 SBR/PS 隐式改变输出格式 `[V-类]` `[I]`（新增；1.3.0/1.4.0 已支持 SBR/PS）
 - 现象：HE-AAC 的 SBR 使输出采样率翻倍、PS 使单声道变立体声；且 SBR 头是**隐式**的，可能在若干帧解码后才出现。与"`open()` 后格式不可变"（T13）**根本冲突**。
-- 必守（裁定 C-11）：
+- **现状（1.4.0）**：SBR（1.3.0）与 PS（1.4.0）已支持；隐式扩展在 `open` 首帧预扫中检出采样率/声道，迟到 PS 仍按帧层拒收；`PcmFormat` 在 `open` 后不再变化（预扫提前定档）。
+- 必守（裁定 C-11，历史 1.0 口径）：
   - 1.0 **只支持 AAC-LC**；ADTS 的 `profile` 字段非 LC → `Unsupported`；
   - 解码过程中解析到 SBR/PS 扩展载荷 → 立即 `Unsupported`（`last_error` 写明"HE-AAC (SBR/PS) 不在 1.0 支持范围"）；
   - 因为隐式信号延迟到达，**必须在 README 明确**：HE-AAC 文件可能在解码前若干帧后才被拒绝，这属预期行为，不是"解码一半崩了"；
@@ -820,6 +821,7 @@
 
 | 版本 | 日期 | 条款 | 变更摘要 | 依据 |
 |---|---|---|---|---|
+| v1.49 | 2026-12-21 | 第十编 T118；T32/T109/T117 状态 | 1.4.0 PS 落地：File1–4 各 346,112 帧@44.1k/2ch，对拍 maxabs 2.086e-7–2.384e-7、整体 SNR 132.98–133.02 dB、PS 相关度 0.673349/0.673466 与参考差 0；新增 CI `ps-gate-v4`；T118 记 C 带参考能量 -96 dB 低于 -80 dB 适用下限故仅记录（4.4.2 vs n7.1 自比也仅 55.9 dB） | `bash tools/aacref/run_ps_gate.sh`；release-notes/v1.4.0.md |
 | v1.46 | 2026-12-21 | 第十编 T117 基线口径；T109 三档关联 | T117 主基线改为 ffmpeg n7.1 `decode_ref`（he.mp4 抽 ADTS 162,606 B）：整体 SNR 131.38 dB、maxabs 7.75e-7、0–11.025k/A/B/C 132.56/118.78/112.15/93.64 dB、能量比 0.00 dB；4.4.2 CLI 交叉 131.33 dB/6.56e-7；参考离散度 4.4.2 vs n7.1 138.30 dB、A/B/C 123.22/117.49/99.44 dB；1.3.0 三档 reason 落地（`he_aac_sbr_unsupported`/`he_aac_ps_unsupported`/`aac_profile_unsupported`，旧 `he_aac_unsupported` 停发），244 测试过 | ffmpeg 4.4.2 CLI + n7.1 `decode_ref` 实测；09 v1.43；02 v1.8 |
 | v1.47 | 2026-12-21 | T114 覆盖面与 CI smoke 数修正 | CI `ci.yml` matrix 实为五个 target（wav/flac/mp3/aac/decode_probe）；1.3.0 三档错误变体已写入全部五个 `classified()` 白名单（`mp3_decode` 曾漏改并由 CI `50718972769` 的 fuzz smoke 抓出） | `.github/workflows/ci.yml` L212；CI `50718972769`；本地五个 `-runs=500` 全过 |
 | v1.48 | 2026-12-21 | T117 收口（门禁 v4 落地） | 门禁 v4 签字落地：硬线 core≥120/A≥110/B≥105/C≥90/\|er_B\|≤0.5/maxabs≤1e-5，全带 SNR 仅记录；he.mp4 帧数以容器时间轴 879,866 为准（ffmpeg 裸 PCM 884,736 含 4,870 帧 tail_pad_diff 仅记录）；新增 `tools/aacref/compare_sbr.py`、`run_sbr_gate.sh` 与 CI `sbr-gate-v4`；修正 T117 旧文中“/usr/bin/ffmpeg n7.1”笔误 | 项目所有者 2026-12-21 签字；`bash tools/aacref/run_sbr_gate.sh`；09 v1.45 |
@@ -946,6 +948,7 @@
 - 处置（09 C-51 签字）：本轮实现"检测即拒"，SBR 模块单独立项、排 C-50 之后；SBR 生效后 `sample_rate` = 核心 ×2、`total_frames` 与帧数 ×2048 对齐。
 - 必守：任何"扩展/可选层"（SBR、PS、PCE 里的扩展、MP4 的 `esds` AOT=5/29）在未实现时都必须**显式拒绝**。判定标准只有一条：**同一份文件，本库输出与主流实现（ffmpeg）能不能对上**——对不上而 API 不报错，就是陷阱，不是"部分支持"。
 - 必守：`get_pcm_format()` 的 `sample_rate` 是契约的一部分。给错采样率的后果比报错严重：调用方会按 22.05k 送声卡/做重采样，产出变速音频且无处告警。
+- 现状（1.3.0/1.4.0）：SBR 与 PS 均已接入解码，不再“检出即拒”；仍不允许“忽略扩展、只解核心”。迟到 PS 保留 `he_aac_ps_unsupported` 防线。
 - 关联：`aac/decoder.rs`（`fill_element` 扫描）、`tests/aac.rs`（HE-AAC 拒绝用例）、09 C-51、实测样本 `ct_nero-heaac.mp4`（163,514 B）→ ADTS 162,606 B（首帧 `ff f1 5c 80 3a 5f fc`）。
 
 ### T110 非音频轨的 `stsd` 能让整条 `moov` 解析失败 `[V]`
@@ -1026,3 +1029,11 @@
 - **修复证据**：`sqrt_f32` 首行 `if x == 0.0 { return 0.0; }`；回归单测 `aac::pns::tests::sqrt_zero_returns_zero`；重跑同一 `he.mp4` 与 ffmpeg 参考（主基线 n7.1 自编 `decode_ref`，he.mp4 无损抽 ADTS；`/usr/bin/ffmpeg` 实为 4.4.2 CLI 作交叉核对）对拍：整体 SNR **131.38 dB**（原 27.48 dB）、最大绝对差 **7.75e-7**（满量程 ±1 口径）；分带 0–11.025 kHz 132.56 dB、A 11.025–12 kHz **118.78 dB**、B 12–20 kHz **112.15 dB**、C 20–22.05 kHz **93.64 dB**；`cargo test --workspace --offline` **241 例**全过，fmt/clippy/doc/thumbv7em/fuzz bins 全绿。
 - 剩余（T117 续跟踪）：原 ≥110 dB 整体草案线已过；**门禁 v4 已于 2026-12-21 签字落地**（硬线 core≥120、A≥110、B≥105、C≥90、|er_B|≤0.5、maxabs≤1e-5；全带 SNR 仅记录；CI `sbr-gate-v4`），C 带实测 93.64 dB 高于 90 dB 线但余量仅 3.64 dB，仍如实记账、不得被整体数字掩盖。
 - 关联：09 C-51“v4 落地补记”与“T117 修复补记”、10 v1.45/v1.15；三司会审裁决 `~/reviews/2026-12-21-audiodec-c51-sbr-doc-tribunal.md`。
+- 1.4.0 续：PS（File1–4）对拍 n7.1 `maxabs` 2.086e-7–2.384e-7、A/B 126.7–130.0 dB、PS 相关度与参考差 0；C 带参考能量仅 -96.1 dB，见 T118。
+
+### T118 PS 门禁 C 带 SNR 低是参考能量/浮点噪底问题，不是解码精度失效（2026-12-21，1.4.0） `[V]`
+
+- 现象：File1–4 对拍 n7.1 `decode_ref` 时整体 SNR 132.98–133.02 dB、`maxabs` 2.1e-7–2.4e-7、A/B 带 126.7–130.0 dB，但按 SBR 门禁的 C 带（20–22.05 kHz）≥90 dB 硬线只有 **51.1–51.3 dB**；同时 ffmpeg 4.4.2 CLI 与 n7.1 `decode_ref` 自比 C 带也只有 **55.90–55.93 dB**（`maxabs` 1.86e-7–2.83e-7）。
+- 成因：PS 样本的 C 带参考能量仅占全带 **-96.1 dB**，接近 f32 输出量化/舍入噪底；任何实现间正常浮点运算顺序差异都会主导该带 SNR，90 dB 阈值不适用（SBR `he.mp4` 的 C 带参考能量并非此量级，实测 93.64 dB）。
+- 处置：`compare_sbr.py --ps` 仅当参考 C 带能量 ≥ **-80 dB**（相对全带）时才把 C 带 SNR 作为硬门槛；低于 -80 dB 时输出 `[RECORD] C_snr`（仍打印数值）。其余硬线不变（帧数/采样率/声道、maxabs≤1e-5、核心/A/B ≥120/110/105、\|er_B\|≤0.5、PS corr≤0.9 且差≤0.1）。门禁源码与 09 C-51 1.4.0 补记同步说明。
+- 必守：分带 SNR 阈值必须绑定该带参考能量量级；能量低于噪底的带不能用高 SNR 线硬判，否则会把浮点舍入误报成算法回归。

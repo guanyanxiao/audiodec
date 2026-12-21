@@ -865,8 +865,9 @@ fn aac_lc_22k_with_timescale_44k_is_not_rejected() {
 }
 
 #[test]
-fn asc_sync_extension_ps_present_is_rejected_at_open() {
-    // 09 C-51 v4：syncExt 0x548 + psPresentFlag=1（同 File4 的 ASC 0x13 88 56 e5 a5 48 80）open 期拒收。
+fn asc_sync_extension_ps_present_is_accepted_at_open() {
+    // 1.4.0：syncExt 0x548 + psPresentFlag=1（同 File4 的 ASC 0x13 88 56 e5 a5 48 80）
+    // 不再在 open 期拒收；SBR/PS 由合成 ADTS 解码路径的带内预扫与解码器处理。
     let asc = vec![0x13u8, 0x88, 0x56, 0xE5, 0xA5, 0x48, 0x80];
     let spec = Spec {
         sizes: vec![16, 16],
@@ -877,20 +878,16 @@ fn asc_sync_extension_ps_present_is_rejected_at_open() {
     };
     let data = build_mp4(&spec);
     let mut dec = Mp4AacDecoder::new();
-    assert_eq!(
-        dec.open(Box::new(bytes(&data))).unwrap_err(),
-        DecodeError::HeAacPsUnsupported
-    );
+    dec.open(Box::new(bytes(&data)))
+        .expect("syncExt PS 信令 1.4.0 起不再拒收");
 }
 
 #[test]
 fn asc_explicit_he_aac_profiles_map_to_three_tier_errors() {
-    // 09 C-51 v4 §五（1.3.0 三档拆分）：
-    // AOT=5（显式 SBR）→ he_aac_sbr_unsupported；AOT=29（PS）→ he_aac_ps_unsupported；
-    // AOT=1（Main）→ aac_profile_unsupported。
+    // 1.4.0 口径：AOT=5（显式 SBR）仍 → he_aac_sbr_unsupported；AOT=1（Main）→
+    // aac_profile_unsupported；AOT=29（PS）改为解析内嵌 LC 配置并接受。
     let cases = [
         (vec![0x2Bu8, 0x88], DecodeError::HeAacSbrUnsupported),
-        (vec![0xEBu8, 0x88], DecodeError::HeAacPsUnsupported),
         (vec![0x0Bu8, 0x88], DecodeError::AacProfileUnsupported),
     ];
     for (asc, want) in cases {
@@ -912,12 +909,29 @@ fn asc_explicit_he_aac_profiles_map_to_three_tier_errors() {
             want.as_str(),
             match want {
                 DecodeError::HeAacSbrUnsupported => "he_aac_sbr_unsupported",
-                DecodeError::HeAacPsUnsupported => "he_aac_ps_unsupported",
                 DecodeError::AacProfileUnsupported => "aac_profile_unsupported",
                 _ => unreachable!(),
             }
         );
     }
+}
+
+#[test]
+fn asc_explicit_aot29_parses_nested_lc_and_opens() {
+    // AOT=29(11101) ext_sfi=4(0100) → nested AOT=2(00010) core sfi=4(0100) ch=1(0001) flags 000
+    // = 11101010000010010000010000000000 → EA 09 04 00
+    let asc = vec![0xEAu8, 0x09, 0x04, 0x00];
+    let spec = Spec {
+        sizes: vec![16, 16],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        asc_override: Some(asc),
+        ..Spec::default()
+    };
+    let data = build_mp4(&spec);
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(&data)))
+        .expect("AOT=29 内嵌 LC 配置必须被接受");
 }
 
 #[test]

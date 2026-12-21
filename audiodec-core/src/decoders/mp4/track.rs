@@ -772,7 +772,10 @@ fn scan_descs(
     Ok(())
 }
 
-/// `AudioSpecificConfig`：只认 LC，`frameLengthFlag==0`，`channel_config ∈ {1,2}`。
+/// `AudioSpecificConfig`：LC 核心（AOT=2），以及 AOT=29（HE-AACv2：外层扩展采样率 +
+/// 内嵌 LC 核心配置，PS 由 AOT 显式信令）。AOT=5 维持 `he_aac_sbr_unsupported`；
+/// 其他 AOT（Main/SSR/LTP 等）仍 `aac_profile_unsupported`。`frameLengthFlag==0`，
+/// `channel_config ∈ {1,2}`（AOT=29 时为内嵌核心声道数，通常是 1）。
 fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
     let mut br = BitReader::new(asc);
     let object_type = br.read(5)? as u8;
@@ -784,12 +787,25 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
         return Err(DecodeError::HeAacSbrUnsupported);
     }
     if object_type == 29 {
-        // HE-AACv2 / PS（AOT=29）：PS 拒收保留（1.3.0 三档拆分）。
-        return Err(DecodeError::HeAacPsUnsupported);
+        // HE-AACv2（AOT=29）：extensionSamplingFrequencyIndex（4 位；15 → 24 位显式率），
+        // 然后内嵌核心 audioObjectType（应为 2=LC），再走 GASpecificConfig。
+        if br.read(4)? == 15 {
+            br.read(24)?;
+        }
+        let nested = br.read(5)? as u8;
+        if nested != 2 {
+            return Err(DecodeError::AacProfileUnsupported);
+        }
+        return parse_ga_lc_tail(&mut br, true);
     }
     if object_type != 2 {
         return Err(DecodeError::AacProfileUnsupported);
     }
+    parse_ga_lc_tail(&mut br, false)
+}
+
+/// GASpecificConfig（LC 核心）：采样率索引/声道配置/三个 flag，随后可选 syncExt。
+fn parse_ga_lc_tail(br: &mut BitReader<'_>, force_sbr: bool) -> Result<Mp4Codec, DecodeError> {
     let sampling_index = br.read(4)? as u8;
     let sample_rate = SAMPLE_RATES
         .get(usize::from(sampling_index))
@@ -812,14 +828,11 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
         return Err(DecodeError::Unsupported);
     }
     // 配置层信令（09 C-51 v4 §四 #4/#5）：GASpecificConfig 之后的 syncExtensionType
-    // 0x2B7 → extensionAudioObjectType=5 → sbrPresentFlag=1（PS 的 0x548 跟在 sbrPresent=1 之后）。
-    // 此处只记标志：probe 仍报 MP4，`Mp4AudioTrack::build`（open 期）才拒。
+    // 0x2B7 → extensionAudioObjectType=5 → sbrPresentFlag=1；0x548 + psPresent=1 同属 PS 信令。
+    // 1.4.0 起 PS 正常解码：配置层只记 SBR 是否显式（决定链路采样率），不再据此拒收。
     let mut ps_signaled = false;
-    let sbr_signaled = asc_sync_ext_signals_sbr(&mut br, &mut ps_signaled);
-    if ps_signaled {
-        // syncExt 0x548 + psPresentFlag=1：HE-AACv2，open 期拒收（09 C-51 v4 §四 #5；1.3.0 三档拆为 PS 档）。
-        return Err(DecodeError::HeAacPsUnsupported);
-    }
+    let sync_sbr = asc_sync_ext_signals_sbr(br, &mut ps_signaled);
+    let sbr_signaled = force_sbr || sync_sbr;
     Ok(Mp4Codec::AacLc(AacLcConfig {
         sample_rate,
         sampling_index,

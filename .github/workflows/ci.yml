@@ -225,6 +225,30 @@ jobs:
       - name: build reference and run SBR gate v4
         run: bash tools/aacref/run_sbr_gate.sh /tmp/c51-evidence /tmp/aacref
 
+  # docs/09 C-51 §六：PS（HE-AAC v2）对齐门禁 v4（1.4.0）。
+  # 固定样本 File1–4（sha256 锁定）+ ffmpeg n7.1 decode_ref；硬失败项与记录项见 compare_sbr.py --ps。
+  ps-gate-v4:
+    name: ps gate v4 (C-51 PS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/aacref
+          key: aacref-n7.1-${{ hashFiles('tools/aacref/build_ffmpeg.sh') }}
+      - name: ensure numpy
+        run: python3 -c "import numpy" 2>/dev/null || python3 -m pip install --quiet --break-system-packages numpy
+      - name: install ffmpeg (lossless ADTS extract)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: fetch c51 evidence
+        run: bash tools/evidence/fetch_c51.sh /tmp/c51-evidence
+      - name: build reference and run PS gate v4
+        run: bash tools/aacref/run_ps_gate.sh /tmp/c51-evidence /tmp/aacref
+
   # docs/03 8.2：PR 每个 target 2 CPU 分钟（C-21）。这里只拦回归，不替代里程碑出口的配额统计。
   fuzz-smoke:
     name: fuzz smoke (${{ matrix.target }})

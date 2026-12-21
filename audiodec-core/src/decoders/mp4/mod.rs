@@ -135,6 +135,11 @@ impl Mp4AacSource {
         self.track.channels()
     }
 
+    /// 容器层标称采样率（含 syncExt/AOT=29 的 2× 换算；零信令隐含 SBR 待解码器预扫确认）。
+    pub fn track_sample_rate(&self) -> u32 {
+        self.track.sample_rate()
+    }
+
     /// 当前样本的 ADTS 头（按 13 位帧长上限校验）。
     fn build_header(&mut self) -> Result<(), SourceError> {
         let size = self
@@ -472,10 +477,22 @@ impl Mp4AacDecoder {
 impl Decoder for Mp4AacDecoder {
     fn open(&mut self, source: Box<dyn AudioSource + Send>) -> Result<(), DecodeError> {
         let src = Mp4AacSource::open(source)?;
-        let trim = src.priming_frames();
-        let total = src.total_frames();
-        let channels = usize::from(src.track_channels());
+        let mut trim = src.priming_frames();
+        let mut total = src.total_frames();
+        let track_rate = src.track_sample_rate();
         self.inner.open(Box::new(src))?;
+        let fmt = self.inner.get_pcm_format();
+        let channels = usize::from(fmt.channels);
+        // 零信令隐含 SBR/PS（如 File2：ASC 无 0x2B7，mdhd timescale=核心率 22050）：
+        // 轨道时长按核心率计，解码器预扫后输出率翻倍 → 输出帧数/裁剪帧数同步按比例换算。
+        if track_rate != 0 && fmt.sample_rate > track_rate {
+            let scale = |v: u64| -> u64 {
+                let n = u128::from(v) * u128::from(fmt.sample_rate);
+                u64::try_from(n / u128::from(track_rate)).unwrap_or(u64::MAX)
+            };
+            trim = scale(trim);
+            total = scale(total);
+        }
         self.trim = trim;
         self.left = trim;
         self.total = total;

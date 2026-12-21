@@ -30,6 +30,9 @@ MAX_ER_B = 0.5
 AUX_OVERALL_SNR = 110.0
 MAX_PS_CORR = 0.9
 MAX_PS_CORR_DIFF = 0.1
+# PS 样本（File1–4）C 带参考能量仅约 -96 dB（相对全带），低于 f32 噪底时 SNR 无意义；
+# 只有当 C 带参考能量达到 -80 dB 以上时才把 C 带 SNR 作为硬门槛，否则仅记录。
+MIN_C_REL_DB = -80.0
 FRAME = 4096
 HOP = 1024
 
@@ -99,6 +102,11 @@ def main():
     ap.add_argument("--expected-channels", type=int, required=True)
     ap.add_argument("--ps", action="store_true", help="启用 PS 左右声道相关度判据")
     ap.add_argument("--label", default="sbr-gate-v4")
+    ap.add_argument(
+        "--ref-dispersion",
+        default="A/B/C=123.22/117.49/99.44 dB（4.4.2 CLI vs n7.1 decode_ref，he.mp4）",
+        help="记录项：参考实现版本间离散度说明",
+    )
     args = ap.parse_args()
 
     try:
@@ -141,7 +149,15 @@ def main():
     check("core_snr", snr["core"] >= MIN_CORE_SNR, f"{snr['core']:.2f} dB >= {MIN_CORE_SNR:g}")
     check("A_snr", snr["A"] >= MIN_A_SNR, f"{snr['A']:.2f} dB >= {MIN_A_SNR:g}")
     check("B_snr", snr["B"] >= MIN_B_SNR, f"{snr['B']:.2f} dB >= {MIN_B_SNR:g}")
-    check("C_snr", snr["C"] >= MIN_C_SNR, f"{snr['C']:.2f} dB >= {MIN_C_SNR:g}")
+    total_ref = sum(pb.values())
+    c_rel_db = db_ratio(pb["C"], total_ref)
+    if args.ps and c_rel_db < MIN_C_REL_DB:
+        print(
+            f"[RECORD] C_snr: {snr['C']:.2f} dB（参考 C 带能量 {c_rel_db:.2f} dB < {MIN_C_REL_DB:g} dB，"
+            "低于门槛适用下限，仅记录）"
+        )
+    else:
+        check("C_snr", snr["C"] >= MIN_C_SNR, f"{snr['C']:.2f} dB >= {MIN_C_SNR:g}")
     check("energy_ratio_B", abs(er_b) <= MAX_ER_B, f"{er_b:+.2f} dB |x| <= {MAX_ER_B:g}")
 
     if args.ps:
@@ -164,7 +180,7 @@ def main():
         f"{overall_snr:.2f} dB（辅助线 {AUX_OVERALL_SNR:g} dB，仅记录不判失败）"
     )
     print(f"[RECORD] tail_pad_diff: {tail_pad_diff} 帧（ref tail padding，仅观测；异常膨胀再告警）")
-    print("[RECORD] reference_dispersion: A/B/C=123.22/117.49/99.44 dB（4.4.2 CLI vs n7.1 decode_ref，静态记录）")
+    print(f"[RECORD] reference_dispersion: {args.ref_dispersion}")
     print(f"[RECORD] windows={windows} hop={HOP} frame={FRAME} hann=1")
 
     ok = all(hard)

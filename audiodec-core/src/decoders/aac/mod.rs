@@ -13,6 +13,8 @@ pub mod imdct;
 pub mod latm;
 pub mod pns;
 pub mod pow43;
+pub mod ps;
+mod pstab;
 pub mod pulse;
 pub mod sbr;
 mod sbrtab;

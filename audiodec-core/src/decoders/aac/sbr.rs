@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 
 use super::bits::BitReader;
 use super::pns::sqrt_f32;
+use super::ps::PsState;
 use super::sbrtab::{
     SbrHuff, MDCT64_COS, NOISE_TABLE, QMF_WINDOW_DS, QMF_WINDOW_US, SBR_HUFF, SBR_OFFSET,
 };
@@ -220,6 +221,7 @@ pub struct SbrState {
     cfg: SbrCfg,
     data: [SbrData; 2],
     work: SbrWork,
+    ps: Box<PsState>,
 }
 
 impl SbrState {
@@ -257,6 +259,7 @@ impl SbrState {
             },
             data: [SbrData::new(), SbrData::new()],
             work: SbrWork::new(),
+            ps: PsState::new(),
         })
     }
 }
@@ -411,8 +414,8 @@ fn huff_decode(br: &mut BitReader<'_>, tab: &SbrHuff) -> Result<i32, DecodeError
 impl SbrState {
     /// 解析一个 `EXT_SBR_DATA` 负载（`bit` 为负载起点位偏移，`bits = cnt*8 - 4`）。
     ///
-    /// 返回 `Err(HeAacPsUnsupported)` 仅表示发现 PS 扩展（HE-AACv2 拒收）；
-    /// 其余解析错误一律按参考实现 turnoff 降级为纯上采样。
+    /// 单声道核心下的 PS 扩展（`bs_extension_id == 2`）解析进 [`PsState`]；
+    /// 解析错误一律按参考实现 turnoff 降级为纯上采样（PS 扩展自身失败只退化为左右复制）。
     pub fn decode_extension(
         &mut self,
         payload: &[u8],
@@ -433,7 +436,6 @@ impl SbrState {
         let cnt = (bits + 4) / 8;
         let mut br = BitReader::at(payload, bit);
         match self.decode_extension_inner(&mut br, crc, cnt, id_aac) {
-            Err(DecodeError::HeAacPsUnsupported) => Err(DecodeError::HeAacPsUnsupported),
             Err(_) => {
                 self.turnoff();
                 Ok(())
@@ -564,13 +566,16 @@ impl SbrState {
             while num_bits_left > 7 {
                 num_bits_left -= 2;
                 let ext_id = br.read(2)?;
-                if ext_id == 2 && id_aac == ELEM_SCE {
-                    // EXTENSION_ID_PS：单声道核心 + PS 扩展 = HE-AACv2，拒收（09 C-51 v4）。
-                    // CPE（立体声核心）里的同值仅按保留扩展跳过（与参考实现一致，he.mp4 实测）。
-                    return Err(DecodeError::HeAacPsUnsupported);
+                if ext_id == 2 && id_aac == ELEM_SCE && num_bits_left >= 0 {
+                    // EXTENSION_ID_PS：单声道核心 + PS 扩展 = HE-AACv2（1.4.0）。
+                    // 解析失败时参考实现消耗剩余位并把 start 清 0（本帧左右复制）。
+                    let used = self.ps.read_data(br, num_bits_left as usize);
+                    num_bits_left -= used as i32;
+                } else {
+                    // CPE（立体声核心）里的 id=2 与其余保留扩展：按参考实现跳过剩余位。
+                    br.skip(num_bits_left.max(0) as usize)?;
+                    num_bits_left = 0;
                 }
-                br.skip(num_bits_left as usize)?;
-                num_bits_left = 0;
             }
             if num_bits_left < 0 {
                 return Err(DecodeError::InvalidData);
@@ -921,7 +926,12 @@ impl SbrState {
         out1: &mut [f32; SBR_FRAME_SAMPLES],
     ) {
         let nch = if id_aac == ELEM_CPE { 2 } else { 1 };
-        let SbrState { cfg, data, work } = self;
+        let SbrState {
+            cfg,
+            data,
+            work,
+            ps,
+        } = self;
         if id_aac != cfg.id_aac || (cfg.start && !cfg.ready_for_dequant) {
             cfg.start = false;
             cfg.ready_for_dequant = false;
@@ -969,7 +979,19 @@ impl SbrState {
             }
             x_gen(cfg, &data[ch], &mut work.x[ch], &work.x_low);
         }
-        for ch in 0..nch {
+        // 单声道核心 + SBR = 隐含 HE-AACv2（参考实现：m4ac.ps == 1）：对 QMF 频谱做 PS，
+        // 无有效 PS 数据（start == false）时左右复制单声道。
+        let out_nch = if id_aac == ELEM_SCE { 2 } else { nch };
+        if id_aac == ELEM_SCE {
+            let top = cfg.kx[1] + cfg.m[1];
+            let [x_l, x_r] = &mut work.x;
+            if ps.active() {
+                ps.apply(x_l, x_r, top);
+            } else {
+                *x_r = *x_l;
+            }
+        }
+        for ch in 0..out_nch {
             let out: &mut [f32; SBR_FRAME_SAMPLES] = if ch == 0 { out0 } else { out1 };
             qmf_synthesis(
                 &mut work.x[ch],

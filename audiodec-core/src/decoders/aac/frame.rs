@@ -72,6 +72,8 @@ pub struct FrameDecoder {
     sbr: Option<Box<SbrState>>,
     /// 当前每帧每声道输出样点数（1024 或 2048）。
     out_samples: usize,
+    /// PS 模式（单声道核心 + SBR = HE-AACv2）：由 `open` 首帧预扫确认后置位。
+    ps_mode: bool,
 }
 
 impl FrameDecoder {
@@ -89,6 +91,7 @@ impl FrameDecoder {
             channels: None,
             sbr: None,
             out_samples: FRAME_SAMPLES,
+            ps_mode: false,
         }
     }
 
@@ -100,6 +103,11 @@ impl FrameDecoder {
     /// 当前每帧每声道输出样点数（SBR 激活后为 2048）。
     pub fn output_samples(&self) -> usize {
         self.out_samples
+    }
+
+    /// `open` 期预扫已确认首帧为单声道核心 + SBR（隐含 PS，输出 2 声道）。
+    pub fn set_ps_mode(&mut self) {
+        self.ps_mode = true;
     }
 
     /// 解一个 `raw_data_block`，把 PCM 写进 `out`（交错）。
@@ -126,8 +134,9 @@ impl FrameDecoder {
         out: &mut [f32],
     ) -> Result<FrameInfo, DecodeError> {
         let Some(head) = audio_element(elements)? else {
+            let core = self.channels.unwrap_or(0);
             return Ok(FrameInfo {
-                channels: self.channels.unwrap_or(0),
+                channels: if self.ps_mode && core == 1 { 2 } else { core },
                 samples: 0,
             });
         };
@@ -218,6 +227,10 @@ impl FrameDecoder {
         }
         let sbr_ext = elements.iter().find_map(|e| e.sbr);
         let id_aac = if count == 2 { ELEM_CPE } else { ELEM_SCE };
+        if id_aac == ELEM_SCE && (sbr_ext.is_some() || self.sbr.is_some()) && !self.ps_mode {
+            // 晚到 SBR/PS：open 首帧预扫未确认 PS，帧中途改输出格式（1→2 声道）一律拒。
+            return Err(DecodeError::HeAacPsUnsupported);
+        }
         if let Some(ext) = sbr_ext {
             let rate = SAMPLE_RATES
                 .get(usize::from(self.sampling_index))
@@ -232,30 +245,20 @@ impl FrameDecoder {
             let mut o1 = [0.0f32; SBR_FRAME_SAMPLES];
             let state = self.sbr.as_mut().ok_or(DecodeError::Internal)?;
             state.apply(id_aac, &pcm0, Some(&pcm1), &mut o0, &mut o1);
-            if out.len() < count * SBR_FRAME_SAMPLES {
+            // SBR 输出恒为立体声：CPE 为双声道核心；SCE 为隐含 PS（HE-AACv2）。
+            if out.len() < 2 * SBR_FRAME_SAMPLES {
                 return Err(DecodeError::InvalidArg);
             }
-            if count == 2 {
-                for (pair, (&l, &r)) in out
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(o0.iter().zip(o1.iter()))
-                {
-                    *pair = [l, r];
-                }
-            } else {
-                for (dst, &src) in out
-                    .get_mut(..SBR_FRAME_SAMPLES)
-                    .ok_or(DecodeError::InvalidArg)?
-                    .iter_mut()
-                    .zip(o0.iter())
-                {
-                    *dst = src;
-                }
+            for (pair, (&l, &r)) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(o0.iter().zip(o1.iter()))
+            {
+                *pair = [l, r];
             }
             return Ok(FrameInfo {
-                channels: count,
+                channels: 2,
                 samples: SBR_FRAME_SAMPLES,
             });
         }

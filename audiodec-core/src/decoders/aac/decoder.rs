@@ -475,18 +475,26 @@ impl AacDecoder {
             ELEM_SCE
         };
         let mut trial = SbrState::new();
-        match trial.decode_extension(payload, ext.bit, ext.bits, ext.crc, id_aac, rate) {
-            Err(DecodeError::HeAacPsUnsupported) => Err(DecodeError::HeAacPsUnsupported),
-            _ => {
-                // 检出 SBR 扩展：标称帧长与输出采样率按 2× 记（解析失败按 turnoff 纯上采样）。
-                self.nominal_samples = SBR_FRAME_SAMPLES;
-                if !self.sbr_rate_applied {
-                    self.fmt.sample_rate = self.fmt.sample_rate.saturating_mul(2);
-                    self.sbr_rate_applied = true;
-                }
-                Ok(())
+        if trial
+            .decode_extension(payload, ext.bit, ext.bits, ext.crc, id_aac, rate)
+            .is_err()
+        {
+            return Ok(());
+        }
+        // 检出 SBR 扩展：标称帧长与输出采样率按 2× 记（解析失败按 turnoff 纯上采样）。
+        self.nominal_samples = SBR_FRAME_SAMPLES;
+        if !self.sbr_rate_applied {
+            self.fmt.sample_rate = self.fmt.sample_rate.saturating_mul(2);
+            self.sbr_rate_applied = true;
+        }
+        if id_aac == ELEM_SCE {
+            // 单声道核心 + SBR = 隐含 HE-AACv2（PS）：输出 2 声道。
+            self.fmt.channels = 2;
+            if let Some(dec) = self.dec.as_mut() {
+                dec.set_ps_mode();
             }
         }
+        Ok(())
     }
 
     /// LOAS 起点解析：跳前导垃圾后取首帧 `StreamMuxConfig`，据此锁定量化参数。
