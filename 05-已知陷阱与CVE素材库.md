@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.47
+**版本**：v1.48
 **生效日期**：2026-12-21
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -822,6 +822,7 @@
 |---|---|---|---|---|
 | v1.46 | 2026-12-21 | 第十编 T117 基线口径；T109 三档关联 | T117 主基线改为 ffmpeg n7.1 `decode_ref`（he.mp4 抽 ADTS 162,606 B）：整体 SNR 131.38 dB、maxabs 7.75e-7、0–11.025k/A/B/C 132.56/118.78/112.15/93.64 dB、能量比 0.00 dB；4.4.2 CLI 交叉 131.33 dB/6.56e-7；参考离散度 4.4.2 vs n7.1 138.30 dB、A/B/C 123.22/117.49/99.44 dB；1.3.0 三档 reason 落地（`he_aac_sbr_unsupported`/`he_aac_ps_unsupported`/`aac_profile_unsupported`，旧 `he_aac_unsupported` 停发），244 测试过 | ffmpeg 4.4.2 CLI + n7.1 `decode_ref` 实测；09 v1.43；02 v1.8 |
 | v1.47 | 2026-12-21 | T114 覆盖面与 CI smoke 数修正 | CI `ci.yml` matrix 实为五个 target（wav/flac/mp3/aac/decode_probe）；1.3.0 三档错误变体已写入全部五个 `classified()` 白名单（`mp3_decode` 曾漏改并由 CI `50718972769` 的 fuzz smoke 抓出） | `.github/workflows/ci.yml` L212；CI `50718972769`；本地五个 `-runs=500` 全过 |
+| v1.48 | 2026-12-21 | T117 收口（门禁 v4 落地） | 门禁 v4 签字落地：硬线 core≥120/A≥110/B≥105/C≥90/\|er_B\|≤0.5/maxabs≤1e-5，全带 SNR 仅记录；he.mp4 帧数以容器时间轴 879,866 为准（ffmpeg 裸 PCM 884,736 含 4,870 帧 tail_pad_diff 仅记录）；新增 `tools/aacref/compare_sbr.py`、`run_sbr_gate.sh` 与 CI `sbr-gate-v4`；修正 T117 旧文中“/usr/bin/ffmpeg n7.1”笔误 | 项目所有者 2026-12-21 签字；`bash tools/aacref/run_sbr_gate.sh`；09 v1.45 |
 | v1.45 | 2026-12-21 | 第十编 T117 | T117 定位并修复：`sqrt_f32(0)` 返回 0，SBR 恢复噪声底；he.mp4 对拍整体 SNR 27.48→131.38 dB、最大绝对差 7.75e-7；分带 0–11.025k/A/B/C 132.56/118.78/112.15/93.64 dB，241 测试过；门禁 v4 分带阈值与逐样本黄金仍待落地 | `b11efff`；`cargo test --workspace --offline`；ffmpeg n7.1 对拍 |
 | v1.0 | 2026-12-16 | — | T1-T28 初版 | — |
 | v1.1 | 2026-12-16 | 全文 | 引入证据分级 `[V]/[I]/[U]`；**推翻 T20/T21**（帧头 code=0 是继承而非错误）；新增 T29-T38；原 8 条无法核实的 CVE/issue 降级 `[U]` 并保留行为；新增已核实 CVE 表（14 条 + 2 条间接）；新增 FLAC CRC 策略（T31/C-25） | C-09 C-12 C-19 C-25 |
@@ -1016,12 +1017,12 @@
 - **修复（2026-12-21，随 C-52 v3）**：footer 判断改成 `major == 4 && (flags & 0x10) != 0`；版本只认 2/3/4；头不足 10 字节的 `ID3` 前缀返回 `None`；负例 `tests/mp3.rs::probe_id3_v23_experimental_flag_does_not_shift_offset`、`tests/aac.rs::probe_id3_v23_experimental_flag_then_adts`、`id3v2_syncsafe_length` 补 v2.3 0x10 → 20 字节断言。
 - 必守：ID3 版本相关的位语义必须带版本门控，不能跨版本复用同一 bit。
 
-### T117 SBR 数值精度曾未达原 ≥110 dB 门禁（27.48 → 131.38 dB，已定位修复 2026-12-21；门禁 v4 分带/黄金待落地） `[I]`
+### T117 SBR 数值精度曾未达原 ≥110 dB 门禁（27.48 → 131.38 dB，已定位修复 2026-12-21；门禁 v4 已落地 2026-12-21） `[I]`
 
 - 现象（2026-12-21，e66cde7 实测）：he.mp4 可解 44,100 Hz / 2ch / f32、879,866 帧、无 NaN/Inf、无样本级 lag，RMS 0.19617 vs ffmpeg 0.19613；但整体 SNR 仅 **27.48 dB**（早期帧 20–27 dB，后期个别帧 50–60 dB），距 09 C-51 v4 门禁 v4 的参考精度/原草案 ≥110 dB 差约 82 dB，属算法级偏差而非 f32 舍入。
 - 证据：`/tmp/he_ref.f32` 与解码输出对拍；`cargo test --workspace` 238 例通过（当前无 SBR SNR 硬门禁）。
 - 现状口径（历史记录，已被下方 2026-12-21 修复推翻）：**功能可用、精度未达标**；README/09/10 不得把 SBR 写成“达标/完整支持 HE-AAC”。C-51 v4 门禁 v4 的逐样本黄金比对与分段阈值（11.025–12 / 12–20 / 20–22.05 kHz）尚未落地，与本条一并待办。
 - 根因（2026-12-21，`b11efff`）：`aac/pns.rs::sqrt_f32(0.0)` 走入“次正规数”分支，把 0 尾数强制补上隐含位 `1<<23`，返回约 `1e-22` 的非零次正规值（而非 0）。SBR `gain_calc` 中 `s_m = sqrt(temp * s_indexmapped)`，当 `s_indexmapped=0` 时 `s_m` 本应为 0 并走噪声底分支；实际为约 `1e-22`，`if s != 0.0` 误判为存在正弦分量，于是把 `s_m≈0` 加进输出、**跳过全部噪声底**，导致高带（kx=28 以上）与 ffmpeg 相位/噪声结构对不上。定位方法：频带 SNR 显示 0–8.9 kHz 达 125–91 dB（QMF/核心路径无问题），kx=28 起相干系数约 0.86、能量比却为 0 dB；屏蔽 `s_m` 后 SNR 27.48→35.92 dB，反证噪声底被跳过。
-- **修复证据**：`sqrt_f32` 首行 `if x == 0.0 { return 0.0; }`；回归单测 `aac::pns::tests::sqrt_zero_returns_zero`；重跑同一 `he.mp4` 与 ffmpeg（`/usr/bin/ffmpeg` n7.1，`-f f32le -acodec pcm_f32le`）对拍：整体 SNR **131.38 dB**（原 27.48 dB）、最大绝对差 **7.75e-7**（满量程 ±1 口径）；分带 0–11.025 kHz 132.56 dB、A 11.025–12 kHz **118.78 dB**、B 12–20 kHz **112.15 dB**、C 20–22.05 kHz **93.64 dB**；`cargo test --workspace --offline` **241 例**全过，fmt/clippy/doc/thumbv7em/fuzz bins 全绿。
-- 剩余（T117 续跟踪）：原 ≥110 dB 整体草案线已过；门禁 v4 的 A/B/C 分段阈值仍须“先测参考离散度再定线”（当前 B 112.15、C 93.64 仅为记录值，不写成“完整达标”），逐样本黄金比对与 1.3.0 收口时落地；C 带 93.64 dB 低于 110 dB 属已知事实，不得被整体数字掩盖。
+- **修复证据**：`sqrt_f32` 首行 `if x == 0.0 { return 0.0; }`；回归单测 `aac::pns::tests::sqrt_zero_returns_zero`；重跑同一 `he.mp4` 与 ffmpeg 参考（主基线 n7.1 自编 `decode_ref`，he.mp4 无损抽 ADTS；`/usr/bin/ffmpeg` 实为 4.4.2 CLI 作交叉核对）对拍：整体 SNR **131.38 dB**（原 27.48 dB）、最大绝对差 **7.75e-7**（满量程 ±1 口径）；分带 0–11.025 kHz 132.56 dB、A 11.025–12 kHz **118.78 dB**、B 12–20 kHz **112.15 dB**、C 20–22.05 kHz **93.64 dB**；`cargo test --workspace --offline` **241 例**全过，fmt/clippy/doc/thumbv7em/fuzz bins 全绿。
+- 剩余（T117 续跟踪）：原 ≥110 dB 整体草案线已过；**门禁 v4 已于 2026-12-21 签字落地**（硬线 core≥120、A≥110、B≥105、C≥90、|er_B|≤0.5、maxabs≤1e-5；全带 SNR 仅记录；CI `sbr-gate-v4`），C 带实测 93.64 dB 高于 90 dB 线但余量仅 3.64 dB，仍如实记账、不得被整体数字掩盖。
 - 关联：09 C-51“v4 落地补记”与“T117 修复补记”、10 v1.45/v1.15；三司会审裁决 `~/reviews/2026-12-21-audiodec-c51-sbr-doc-tribunal.md`。

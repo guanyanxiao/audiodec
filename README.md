@@ -73,6 +73,8 @@ cargo fuzz run mp3_decode -- -runs=500   # CI 五个 smoke 之一
 cargo fuzz run wav_decode -- -runs=500
 # C-51 证据素材下载 + sha256 校验（CI 同名 job：evidence-c51）
 bash tools/evidence/fetch_c51.sh /tmp/c51-evidence
+# C-51 SBR 门禁 v4（he.mp4 固定样本 + n7.1 decode_ref；CI 同名 job：sbr-gate-v4）
+bash tools/aacref/run_sbr_gate.sh
 ```
 
 ## 法律声明
