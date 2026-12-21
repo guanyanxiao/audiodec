@@ -542,3 +542,28 @@ fn mp4_he_aac_sbr_opens_and_decodes() {
     assert_eq!(audio_decoder_close(ctx), OK);
     audio_decoder_free(ctx);
 }
+
+#[test]
+fn probe_preserves_aac_profile_unsupported_reason() {
+    let ctx = audio_decoder_new();
+    // ADIF：probe 直接报 profile 不支持，FFI 不得改写成 no_supported_magic。
+    let adif = b"ADIF";
+    assert_eq!(
+        audio_decoder_open_memory(ctx, adif.as_ptr(), adif.len()),
+        UNSUPPORTED
+    );
+    assert_eq!(last_error(ctx), "PROBE:probe:aac_profile_unsupported");
+
+    // AOT=29 nested AOT=1 的 4 帧 LOAS：同一语义必须透传。
+    let bad_latm: [u8; 26] = [
+        0x56, 0xe0, 0x08, 0x20, 0x00, 0xeb, 0x8a, 0x04, 0x0f, 0xf0, 0x00, 0x56, 0xe0, 0x02, 0x80,
+        0x00, 0x56, 0xe0, 0x02, 0x80, 0x00, 0x56, 0xe0, 0x02, 0x80, 0x00,
+    ];
+    assert_eq!(
+        audio_decoder_open_memory(ctx, bad_latm.as_ptr(), bad_latm.len()),
+        UNSUPPORTED
+    );
+    assert_eq!(last_error(ctx), "PROBE:probe:aac_profile_unsupported");
+    assert_eq!(audio_decoder_get_state(ctx), 0);
+    audio_decoder_free(ctx);
+}

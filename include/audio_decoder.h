@@ -102,7 +102,8 @@ int32_t audio_decoder_open_memory(AudioDecoderContext* ctx, const uint8_t* data,
  * 功能：从不可 seek 的流打开（管道、网络、内存游标等）。
  * 参数：read_fn —— 读回调，不可为 NULL；user —— 透传给 read_fn 的调用方指针。
  * 返回：AUDIO_DECODER_OK 或错误码。
- * 说明：该 ctx 上的 audio_decoder_seek 必定返回 UNSUPPORTED；
+ * 说明：该 ctx 上当前解码帧内移动与前向 seek 可用，跨帧回退返回 UNSUPPORTED
+ *       （reason seek_unsupported，如 AAC:seek:seek_unsupported）；
  *       get_total_frames 的 known 可能为 0（长度未知）。
  * 线程：同 ctx 不并发即可。
  */
@@ -121,7 +122,8 @@ int32_t audio_decoder_close(AudioDecoderContext* ctx);
  *       buffer_capacity_elems —— **元素**容量（不是字节数）；
  *       elems_written —— 必填出参，写出**交织元素数**（不是字节数，不是帧数）。
  * 返回：OK 或错误码；EOF 时返回 OK 且 *elems_written == 0。
- * 错误：NULL_PTR、NOT_OPEN、INVALID_ARG（容量不足一帧，即 < channels 时**不写任何字节**）、
+ * 错误：NULL_PTR、NOT_OPEN、INVALID_ARG（容量不足一帧，即 < channels 时**不写任何字节**；
+ *       capacity == 0 时 reason 为 buffer_too_small，0 < capacity < channels 时为 invalid_arg）、
  *       INVALID_DATA、IO_ERROR、LIMIT_EXCEEDED、INTERNAL。
  * 线程：同 ctx 不并发即可。
  */

@@ -701,8 +701,10 @@ impl Decoder for AacDecoder {
             }
             self.restart()?;
         } else {
-            // 前向：把当前帧剩余部分记为已交付。
+            // 前向：把当前帧剩余部分记为已交付。丢弃已解码帧后 frame_start 同步到 pos，
+            // 否则之后回到旧 frame_start..pos 之间会被误判为前向而不触发 restart（源可能已在 EOF）。
             self.pos = self.frame_start + self.frame_frames as u64;
+            self.frame_start = self.pos;
             self.frame_frames = 0;
             self.cursor = 0;
         }
@@ -719,6 +721,7 @@ impl Decoder for AacDecoder {
             if self.pos + n + n <= frame {
                 self.consume(cur.total_len);
                 self.pos += n;
+                self.frame_start = self.pos;
                 continue;
             }
             // 剩下至多两帧：老实解出来。第一帧的输出丢弃，只为了把 IMDCT 重叠
@@ -736,6 +739,7 @@ impl Decoder for AacDecoder {
             self.frame_frames = 0;
             self.cursor = 0;
             self.pos += n;
+            self.frame_start = self.pos;
         }
     }
 

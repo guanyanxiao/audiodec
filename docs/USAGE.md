@@ -110,7 +110,8 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 1. **先建句柄再打开**：`audio_decoder_new()` → `open_file` / `open_memory` / `open_stream`。
    所有调用返回 `int32_t`，`0` 是 OK，负数是错误码（见头文件宏；EOF 不是错误）。
 2. **`read_*` 的单位是交织元素数**，不是字节、不是帧。返回值恒为声道数的整数倍，末帧不会给你半帧。
-   `AUDIO_DECODER_INVALID_ARG` 表示你给的容量不足一帧（此时一个字节都不会写）。
+   `AUDIO_DECODER_INVALID_ARG` 表示你给的容量不足一帧（此时一个字节都不会写）；reason 区分：
+   `buffer_capacity_elems == 0` → `buffer_too_small`，`0 < buffer_capacity_elems < channels` → `invalid_arg`。
 3. **位置单位是采样帧**（每声道一个样本）：`seek` / `get_position` / `get_total_frames` 都用帧。
    要把元素数换算成帧，除以声道数。
 4. **`total_frames` 必须同时看 `known` 出参**：`known == 0` 时帧数值未定义。
@@ -133,7 +134,8 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 **macOS**：`libaudiodec_ffi.dylib` 是 universal（x86_64 + arm64），`lipo -info` 可验证。
 
-**不可 seek 的流**（管道、网络）：用 `open_stream` 传入读回调；这种 ctx 上 `seek` 一定返回 `UNSUPPORTED`，
+**不可 seek 的流**（管道、网络）：用 `open_stream` 传入读回调；这种 ctx 上当前解码帧内移动与跨帧前向 seek 可用，
+跨帧回退返回 `UNSUPPORTED`（reason `seek_unsupported`，如 `AAC:seek:seek_unsupported`；其余格式按各自实现），
 `total_frames` 的 `known` 通常为 0。
 
 ---
@@ -144,7 +146,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 - 不重采样、不改声道、不做响度处理；`get_pcm_format` 报的是**源原生格式**。
 - **MP4（v1.2 起）**：探测看到 `ftyp` 且 `moov/stsd` 是 `mp4a` 报 `MP4`、是 `alac` 报 `ALAC`（`audio_decoder_probe` 的枚举追加在末尾，旧序号不变）。`elst` 的 priming 由库内裁掉，交付帧数与其它播放器一致；8 KiB 窗口内够不着 `moov` 的不可 seek 流报 `UNSUPPORTED`。
-- **HE-AAC（1.3.0 起 SBR 支持，1.4.0 起 PS 支持）**：`probe` 仍报 `AAC`/`MP4`。HE-AAC v1（SBR）进入 SBR 解码（he.mp4 实测 44.1k/2ch/**879,866 帧**，与 ffmpeg n7.1 参考整体 SNR **131.38 dB**、maxabs 7.75e-7；CI `sbr-gate-v4` 硬线 maxabs≤1e-5、核心/A/B/C ≥ 120/110/105/90 dB、能量比 ±0.5 dB）。HE-AAC v2（PS）自 1.4.0 起解码（File1–4 各 44.1k/2ch/**346,112 帧**，对拍 n7.1 `maxabs` 2.086e-7–2.384e-7、整体 SNR 132.98–133.02 dB、PS 相关度 0.673349/0.673466 与参考差 0；CI `ps-gate-v4`；C 带参考能量约 -96 dB，低于 -80 dB 适用下限故仅记录）。迟到 PS/格式中途变化仍返回 `UNSUPPORTED`，reason 为 `he_aac_ps_unsupported`（三档：SBR `he_aac_sbr_unsupported` / PS `he_aac_ps_unsupported` / 一般 AAC profile `aac_profile_unsupported`；旧 `he_aac_unsupported` 1.3.0 起不再发出）——正常 PS 流不再报此错。
+- **HE-AAC（1.3.0 起 SBR 支持，1.4.0 起 PS 支持）**：`probe` 仍报 `AAC`/`MP4`。HE-AAC v1（SBR）进入 SBR 解码（he.mp4 实测 44.1k/2ch/**879,866 帧**，与 ffmpeg n7.1 参考整体 SNR **131.38 dB**、maxabs 7.75e-7；CI `sbr-gate-v4` 硬线 maxabs≤1e-5、核心/A/B/C ≥ 120/110/105/90 dB、能量比 ±0.5 dB）。HE-AAC v2（PS）自 1.4.0 起解码（File1–4 各 44.1k/2ch/**346,112 帧**，对拍 n7.1 `maxabs` 2.086e-7–2.384e-7、整体 SNR 132.98–133.02 dB、PS 相关度 0.673349/0.673466 与参考差 0；CI `ps-gate-v4`；C 带参考能量约 -96 dB，低于 -80 dB 适用下限故仅记录）。迟到 PS/格式中途变化仍返回 `UNSUPPORTED`，reason 为 `he_aac_ps_unsupported`（三档：SBR `he_aac_sbr_unsupported` / PS `he_aac_ps_unsupported` / 一般 AAC profile `aac_profile_unsupported`；旧 `he_aac_unsupported` 1.3.0 起不再发出）——正常 PS 流不再报此错。中途 `StreamMuxConfig` 配置漂移内部返回 `DecodeError::Unsupported`，C ABI 映射为 `UNSUPPORTED` / reason `format_not_implemented`（形如 `AAC:read:format_not_implemented`），不新增错误码；播放器/调用方按终止流处理。`probe` 只从起点（或跳过 ID3v2 后）识别 ADTS/LOAS，不扫描前导垃圾；ADTS 解码器的 64 KiB 前导跳过不延伸到 `probe`/FFI。
 - 不做整流的 MD5 校验（要两遍解码，与流式/内存预算冲突）。
 - 不可 seek 的流不解析索引：无长度、MP3 的索引帧会作为静音输出、LAME 的 delay/padding 不裁。
 - LAME 扩展的识别判据是“扩展块首字节非 0”，不枚举写入器字符串；已验证 `LAME` / `Lavc` 两种布局。

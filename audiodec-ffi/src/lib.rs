@@ -104,11 +104,14 @@ impl AudioDecoderContext {
         let format = match probe(&mut src) {
             Ok(f) => f,
             Err(err) => {
+                let (code, mapped_reason) = error::map_decode(err);
                 let reason = match err {
                     DecodeError::InvalidData => error::reason::PROBE_TOO_SHORT,
+                    DecodeError::AacProfileUnsupported
+                    | DecodeError::HeAacSbrUnsupported
+                    | DecodeError::HeAacPsUnsupported => mapped_reason,
                     _ => error::reason::PROBE_UNSUPPORTED,
                 };
-                let code = error::map_decode(err).0;
                 let label = self.format_label;
                 self.set_error(label, "probe", reason, None);
                 return code;
@@ -320,19 +323,29 @@ pub extern "C" fn audio_decoder_open_stream(
 }
 
 /// 关闭并释放内部解码资源；未打开时也返回 `OK`（幂等）。
+///
+/// 不走 `guard!`：poisoned 态下仍必须允许 close 完成清理并复位，才能按契约重开。
 #[no_mangle]
 pub extern "C" fn audio_decoder_close(ctx: *mut AudioDecoderContext) -> i32 {
-    guard!(ctx, c => {
-        c.poisoned = false;
-        match c.decoder.close() {
-            Ok(()) => {
-                c.clear_error();
-                c.format_label = error::FORMAT_ABI;
-                OK
-            }
-            Err(err) => c.fail(err, "close"),
+    let Some(c) = (unsafe { ctx.as_mut() }) else {
+        return NULL_PTR;
+    };
+    match catch_unwind(AssertUnwindSafe(|| c.decoder.close())) {
+        Ok(Ok(())) => {
+            c.poisoned = false;
+            c.clear_error();
+            c.format_label = error::FORMAT_ABI;
+            OK
         }
-    })
+        Ok(Err(err)) => {
+            c.poisoned = false;
+            c.fail(err, "close")
+        }
+        Err(_) => {
+            c.poison();
+            INTERNAL
+        }
+    }
 }
 
 /// 三路读取的公共实现。
@@ -560,4 +573,77 @@ pub extern "C" fn audio_decoder_last_error(ctx: *mut AudioDecoderContext) -> *co
 #[no_mangle]
 pub extern "C" fn audio_decoder_abi_version() -> i32 {
     ABI_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav16_mono(samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut w = Vec::with_capacity(44 + data_len as usize);
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data_len).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&8000u32.to_le_bytes());
+        w.extend_from_slice(&16000u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            w.extend_from_slice(&s.to_le_bytes());
+        }
+        w
+    }
+
+    #[test]
+    fn close_clears_poisoned_state_and_allows_reopen() {
+        let bytes = wav16_mono(&[100, -100]);
+        let ctx = audio_decoder_new();
+        assert_eq!(
+            audio_decoder_open_memory(ctx, bytes.as_ptr(), bytes.len()),
+            OK
+        );
+        // 模拟 panic 置位后的 poisoned 态。
+        unsafe {
+            (*ctx).poisoned = true;
+        }
+        assert_eq!(
+            audio_decoder_get_state(ctx),
+            DecoderState::Poisoned.as_i32()
+        );
+        let mut buf = [0i16; 2];
+        let mut written = 0usize;
+        assert_eq!(
+            audio_decoder_read(ctx, buf.as_mut_ptr(), 2, &mut written),
+            INTERNAL
+        );
+
+        // close 必须绕过 poisoned 拦截，清理并复位到 CLOSED。
+        assert_eq!(audio_decoder_close(ctx), OK);
+        assert_eq!(audio_decoder_get_state(ctx), DecoderState::Closed.as_i32());
+        // 复位后可重开并正常读出样本。
+        assert_eq!(
+            audio_decoder_open_memory(ctx, bytes.as_ptr(), bytes.len()),
+            OK
+        );
+        assert_eq!(
+            audio_decoder_read(ctx, buf.as_mut_ptr(), 2, &mut written),
+            OK
+        );
+        assert_eq!((written, buf), (2, [100, -100]));
+        assert_eq!(audio_decoder_close(ctx), OK);
+        audio_decoder_free(ctx);
+
+        // poisoned 态下 free 也必须安全回收。
+        let ctx2 = audio_decoder_new();
+        unsafe {
+            (*ctx2).poisoned = true;
+        }
+        audio_decoder_free(ctx2);
+    }
 }

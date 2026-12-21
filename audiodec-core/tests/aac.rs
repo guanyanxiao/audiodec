@@ -1985,6 +1985,56 @@ fn latm_zero_signaling_sbr_prescan_doubles_rate() {
 }
 
 #[test]
+fn latm_forward_skip_then_backward_seek_restarts() {
+    // 1.7.0 回归：前向快路径跳过帧后 frame_start 必须同步前进，否则回到旧范围
+    // 会被误判为前向、源已停在 EOF，read 恒 0（宿主冒烟发现）。
+    let frames = he_mp4_raw_frames(32);
+    let latm = raw_frames_to_latm(&frames, 5, 7, 2, 4, 20);
+    let mut seq_dec = open_aac(&latm);
+    let seq = read_f32_exact(&mut seq_dec, 4096, 2);
+
+    let mut dec = open_aac(&latm);
+    // 跨帧前向后回退到非 0 帧。
+    assert_eq!(dec.seek(5000).expect("forward skip"), 5000);
+    assert_eq!(dec.seek(100).expect("backward after forward skip"), 100);
+    let got = read_f32_exact(&mut dec, 512, 2);
+    let want = &seq[100 * 2..(100 + 512) * 2];
+    let max_diff = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-5, "前向跳过后回退 100 不一致: {max_diff}");
+
+    // seek 超出末尾 clamp 到 EOF，再回退到非 0 帧与 0 帧。
+    assert_eq!(dec.seek(1_000_000).expect("seek beyond end"), 65_536);
+    let mut eof = [0.0f32; 8];
+    assert_eq!(dec.read_f32(&mut eof).expect("EOF read"), 0);
+    assert_eq!(dec.seek(1000).expect("backward after EOF"), 1000);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    let after = read_f32_exact(&mut dec, 256, 2);
+    let want = &seq[1000 * 2..(1000 + 256) * 2];
+    let max_diff = after
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-5, "EOF 后回退 1000 不一致: {max_diff}");
+
+    assert_eq!(dec.seek(1_000_000).expect("seek beyond end again"), 65_536);
+    assert_eq!(dec.read_f32(&mut eof).expect("EOF read again"), 0);
+    assert_eq!(dec.seek(0).expect("backward to 0 after EOF"), 0);
+    let head = read_f32_exact(&mut dec, 64, 2);
+    let max_diff = head
+        .iter()
+        .zip(&seq[..128])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-5, "EOF 后回退 0 不一致: {max_diff}");
+}
+
+#[test]
 fn latm_explicit_aot29_sets_ps_output_format_at_open() {
     // AOT=29：核心 22,050 Hz / 单声道，显式 PS → 输出 44,100 Hz / 2ch。
     let mut w = BitWriter::new();
