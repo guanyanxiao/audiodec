@@ -879,8 +879,45 @@ fn asc_sync_extension_ps_present_is_rejected_at_open() {
     let mut dec = Mp4AacDecoder::new();
     assert_eq!(
         dec.open(Box::new(bytes(&data))).unwrap_err(),
-        DecodeError::HeAacUnsupported
+        DecodeError::HeAacPsUnsupported
     );
+}
+
+#[test]
+fn asc_explicit_he_aac_profiles_map_to_three_tier_errors() {
+    // 09 C-51 v4 §五（1.3.0 三档拆分）：
+    // AOT=5（显式 SBR）→ he_aac_sbr_unsupported；AOT=29（PS）→ he_aac_ps_unsupported；
+    // AOT=1（Main）→ aac_profile_unsupported。
+    let cases = [
+        (vec![0x2Bu8, 0x88], DecodeError::HeAacSbrUnsupported),
+        (vec![0xEBu8, 0x88], DecodeError::HeAacPsUnsupported),
+        (vec![0x0Bu8, 0x88], DecodeError::AacProfileUnsupported),
+    ];
+    for (asc, want) in cases {
+        let spec = Spec {
+            sizes: vec![16, 16],
+            chunks: vec![2],
+            stts: vec![(2, 1024)],
+            asc_override: Some(asc.clone()),
+            ..Spec::default()
+        };
+        let data = build_mp4(&spec);
+        let mut dec = Mp4AacDecoder::new();
+        assert_eq!(
+            dec.open(Box::new(bytes(&data))).unwrap_err(),
+            want,
+            "ASC {asc:02X?}"
+        );
+        assert_eq!(
+            want.as_str(),
+            match want {
+                DecodeError::HeAacSbrUnsupported => "he_aac_sbr_unsupported",
+                DecodeError::HeAacPsUnsupported => "he_aac_ps_unsupported",
+                DecodeError::AacProfileUnsupported => "aac_profile_unsupported",
+                _ => unreachable!(),
+            }
+        );
+    }
 }
 
 #[test]

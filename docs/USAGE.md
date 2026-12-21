@@ -6,7 +6,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 可解码 | WAV（PCM 8/16/24/32-bit、float 32/64）、FLAC（16/20/24 bit）、**FLAC-in-Ogg（.oga/.ogg）**、MP3（Layer III）、AAC-LC（ADTS、LATM/LOAS、**MP4 里的 AAC-LC**）、**MP4 里的 ALAC（16/24 bit）** |
-| 明确不支持 | ADIF 容器、AAC 的 PS（HE-AAC v2，`HeAacUnsupported`）、fragmented MP4、CAF 里的 ALAC、Ogg 里的 Vorbis/Opus、多节目/多层 LATM、MP3 Layer I/II；不做编码 |
+| 明确不支持 | ADIF 容器、AAC 的 PS（HE-AAC v2，`HeAacPsUnsupported`，reason `he_aac_ps_unsupported`）、fragmented MP4、CAF 里的 ALAC、Ogg 里的 Vorbis/Opus、多节目/多层 LATM、MP3 Layer I/II；不做编码 |
 | C ABI | ABI 版本 1，手写头文件 `audio_decoder.h`，无 bindgen，C11 可直接用 |
 | 许可 | 无，保留所有权利，未授予使用许可；MP3 数值表取自 minimp3（CC0 1.0）的数据，算法独立重写，见包内 `NOTICE` |
 
@@ -143,7 +143,7 @@ macOS: clang main.c -L. -laudiodec_ffi -Wl,-rpath,@executable_path -o app
 
 - 不重采样、不改声道、不做响度处理；`get_pcm_format` 报的是**源原生格式**。
 - **MP4（v1.2 起）**：探测看到 `ftyp` 且 `moov/stsd` 是 `mp4a` 报 `MP4`、是 `alac` 报 `ALAC`（`audio_decoder_probe` 的枚举追加在末尾，旧序号不变）。`elst` 的 priming 由库内裁掉，交付帧数与其它播放器一致；8 KiB 窗口内够不着 `moov` 的不可 seek 流报 `UNSUPPORTED`。
-- **HE-AAC（v1.2 起拒收；1.3.0 开发中 SBR 已实现）**：`probe` 仍报 `AAC`/`MP4`。HE-AAC v1（SBR）进入 SBR 解码（he.mp4 实测 44.1k/2ch/879,866 帧；对拍整体 SNR 131.33 dB，原 ≥110 dB 草案线通过；门禁 v4 分带阈值/逐样本黄金待落地，T117）；HE-AAC v2（PS）仍 `open`/解码返回 `UNSUPPORTED`，reason 为 `he_aac_unsupported`（与一般 `format_not_implemented` 区分）——不要当成"文件坏了"。
+- **HE-AAC（v1.2 起拒收；1.3.0 开发中 SBR 已实现）**：`probe` 仍报 `AAC`/`MP4`。HE-AAC v1（SBR）进入 SBR 解码（he.mp4 实测 44.1k/2ch/879,866 帧；对拍整体 SNR 131.38 dB，原 ≥110 dB 草案线通过；门禁 v4 分带阈值/逐样本黄金待落地，T117）；HE-AAC v2（PS）仍 `open`/解码返回 `UNSUPPORTED`，reason 为 `he_aac_ps_unsupported`（1.3.0 起三档：SBR `he_aac_sbr_unsupported` / PS `he_aac_ps_unsupported` / 一般 AAC profile `aac_profile_unsupported`；旧 `he_aac_unsupported` 不再发出）——不要当成"文件坏了"。
 - 不做整流的 MD5 校验（要两遍解码，与流式/内存预算冲突）。
 - 不可 seek 的流不解析索引：无长度、MP3 的索引帧会作为静音输出、LAME 的 delay/padding 不裁。
 - LAME 扩展的识别判据是“扩展块首字节非 0”，不枚举写入器字符串；已验证 `LAME` / `Lavc` 两种布局。

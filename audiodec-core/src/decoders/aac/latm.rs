@@ -175,11 +175,11 @@ fn parse_audio_specific_config(br: &mut BitReader<'_>) -> Result<MuxConfig, Deco
     let object_type = br.read(5)? as u8;
     if object_type == 31 {
         // 31 = 6 位扩展 object type，必然是 LC 以外的东西。
-        return Err(DecodeError::Unsupported);
+        return Err(DecodeError::AacProfileUnsupported);
     }
     if object_type != 2 {
         // 只做 LC（07 第五编），Main/SSR/LTP/SBR/USAC 一律拒绝。
-        return Err(DecodeError::Unsupported);
+        return Err(DecodeError::AacProfileUnsupported);
     }
     let sampling_index = br.read(4)? as u8;
     if sampling_index > 12 {

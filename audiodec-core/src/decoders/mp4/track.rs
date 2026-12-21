@@ -777,14 +777,18 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
     let mut br = BitReader::new(asc);
     let object_type = br.read(5)? as u8;
     if object_type == 31 {
-        return Err(DecodeError::Unsupported);
+        return Err(DecodeError::AacProfileUnsupported);
     }
-    if object_type == 5 || object_type == 29 {
-        // HE-AAC / HE-AACv2：本轮拒收，错误串与普通不支持区分（09 C-51；SBR 单独立项）。
-        return Err(DecodeError::HeAacUnsupported);
+    if object_type == 5 {
+        // 显式 SBR 配置（AOT=5）：当前 SBR 仅走 LC 核心 + syncExt/带内路径（09 C-51 v4 §五）。
+        return Err(DecodeError::HeAacSbrUnsupported);
+    }
+    if object_type == 29 {
+        // HE-AACv2 / PS（AOT=29）：PS 拒收保留（1.3.0 三档拆分）。
+        return Err(DecodeError::HeAacPsUnsupported);
     }
     if object_type != 2 {
-        return Err(DecodeError::Unsupported);
+        return Err(DecodeError::AacProfileUnsupported);
     }
     let sampling_index = br.read(4)? as u8;
     let sample_rate = SAMPLE_RATES
@@ -813,8 +817,8 @@ fn parse_asc(asc: &[u8]) -> Result<Mp4Codec, DecodeError> {
     let mut ps_signaled = false;
     let sbr_signaled = asc_sync_ext_signals_sbr(&mut br, &mut ps_signaled);
     if ps_signaled {
-        // syncExt 0x548 + psPresentFlag=1：HE-AACv2，open 期拒收（09 C-51 v4 §四 #5；暂与 SBR 同变体，三档 1.3.0 拆）。
-        return Err(DecodeError::HeAacUnsupported);
+        // syncExt 0x548 + psPresentFlag=1：HE-AACv2，open 期拒收（09 C-51 v4 §四 #5；1.3.0 三档拆为 PS 档）。
+        return Err(DecodeError::HeAacPsUnsupported);
     }
     Ok(Mp4Codec::AacLc(AacLcConfig {
         sample_rate,

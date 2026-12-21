@@ -189,6 +189,10 @@ impl AudioSource for WindowSource {
 /// **两条判据都跑**；只中一条才采用；都中 → MP3 补第二帧校验（ADTS 本就两帧门槛），
 /// 仍分不出 → `Unsupported`（不静默优先 MP3）。
 fn probe_audio(src: &mut dyn AudioSource, head: &[u8]) -> Result<Format, DecodeError> {
+    // ADIF：AAC 家族但本库不接的封装/配置（09 C-51 v4 §五：aac_profile_unsupported）。
+    if head.get(..4) == Some(b"ADIF") {
+        return Err(DecodeError::AacProfileUnsupported);
+    }
     let tagged = head.get(..3) == Some(b"ID3");
     if !tagged {
         if probe_mpeg_audio(src, 0, PROBE_WINDOW)? {
@@ -332,6 +336,7 @@ fn probe_latm(src: &mut dyn AudioSource) -> Result<Format, DecodeError> {
     };
     match latm::parse_audio_mux_element(body, None) {
         Ok(el) if el.config.is_some() => {}
+        Err(DecodeError::AacProfileUnsupported) => return Err(DecodeError::AacProfileUnsupported),
         _ => return Err(DecodeError::Unsupported),
     }
     let Some(second) = win.get(first.frame_len..) else {

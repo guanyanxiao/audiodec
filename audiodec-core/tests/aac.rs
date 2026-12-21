@@ -1477,6 +1477,22 @@ fn open_aac(data: &[u8]) -> AacDecoder {
 }
 
 #[test]
+fn adts_non_lc_profile_maps_to_aac_profile_unsupported() {
+    // 09 C-51 v4 §五：ADTS profile=Main（object_type=1）→ aac_profile_unsupported。
+    let mut data = S_44K_192K.to_vec();
+    data[2] &= 0x3F; // 清掉 profile 两位 → Main
+    let mut dec = AacDecoder::new();
+    assert_eq!(
+        dec.open(Box::new(adts_source(data))).unwrap_err(),
+        DecodeError::AacProfileUnsupported
+    );
+    assert_eq!(
+        DecodeError::AacProfileUnsupported.as_str(),
+        "aac_profile_unsupported"
+    );
+}
+
+#[test]
 fn decoder_pcm_matches_direct_frame_path() {
     let expect = direct_pcm(S_44K_192K);
     let mut dec = open_aac(S_44K_192K);

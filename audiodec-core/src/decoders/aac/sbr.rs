@@ -2,7 +2,7 @@
 //!
 //! 口径（09 C-51 v4 + 复议）：带内 `EXT_SBR_DATA`/`EXT_SBR_DATA_CRC` 是最后防线，
 //! 检出即进入 SBR 解码（输出 2× 采样率、2048 样点/帧）；解析出 PS 扩展（`bs_extension_id == 2`）
-//! 即返回 [`DecodeError::HeAacUnsupported`]（HE-AACv2 拒收保留）。帧内位流解析失败按参考实现
+//! 即返回 [`DecodeError::HeAacPsUnsupported`]（HE-AACv2 拒收保留）。帧内位流解析失败按参考实现
 //! 「turnoff」降级为纯上采样（QMF 分析→合成），不让整帧失败。
 
 #![allow(clippy::needless_range_loop, clippy::excessive_precision)]
@@ -411,7 +411,7 @@ fn huff_decode(br: &mut BitReader<'_>, tab: &SbrHuff) -> Result<i32, DecodeError
 impl SbrState {
     /// 解析一个 `EXT_SBR_DATA` 负载（`bit` 为负载起点位偏移，`bits = cnt*8 - 4`）。
     ///
-    /// 返回 `Err(HeAacUnsupported)` 仅表示发现 PS 扩展（HE-AACv2 拒收）；
+    /// 返回 `Err(HeAacPsUnsupported)` 仅表示发现 PS 扩展（HE-AACv2 拒收）；
     /// 其余解析错误一律按参考实现 turnoff 降级为纯上采样。
     pub fn decode_extension(
         &mut self,
@@ -433,7 +433,7 @@ impl SbrState {
         let cnt = (bits + 4) / 8;
         let mut br = BitReader::at(payload, bit);
         match self.decode_extension_inner(&mut br, crc, cnt, id_aac) {
-            Err(DecodeError::HeAacUnsupported) => Err(DecodeError::HeAacUnsupported),
+            Err(DecodeError::HeAacPsUnsupported) => Err(DecodeError::HeAacPsUnsupported),
             Err(_) => {
                 self.turnoff();
                 Ok(())
@@ -567,7 +567,7 @@ impl SbrState {
                 if ext_id == 2 && id_aac == ELEM_SCE {
                     // EXTENSION_ID_PS：单声道核心 + PS 扩展 = HE-AACv2，拒收（09 C-51 v4）。
                     // CPE（立体声核心）里的同值仅按保留扩展跳过（与参考实现一致，he.mp4 实测）。
-                    return Err(DecodeError::HeAacUnsupported);
+                    return Err(DecodeError::HeAacPsUnsupported);
                 }
                 br.skip(num_bits_left as usize)?;
                 num_bits_left = 0;

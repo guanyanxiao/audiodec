@@ -414,8 +414,8 @@ impl AacDecoder {
         let buf = self.buf.get(..filled).ok_or(DecodeError::Internal)?;
         let hdr = parse_header(buf)?;
         if hdr.object_type != 2 {
-            // 07 第五编：只做 LC；Main/SSR/LTP 一律拒绝。
-            return Err(DecodeError::Unsupported);
+            // 07 第五编：只做 LC；Main/SSR/LTP 一律拒绝（1.3.0 三档：aac_profile_unsupported）。
+            return Err(DecodeError::AacProfileUnsupported);
         }
         if hdr.raw_blocks != 0 {
             return Err(DecodeError::Unsupported);
@@ -476,7 +476,7 @@ impl AacDecoder {
         };
         let mut trial = SbrState::new();
         match trial.decode_extension(payload, ext.bit, ext.bits, ext.crc, id_aac, rate) {
-            Err(DecodeError::HeAacUnsupported) => Err(DecodeError::HeAacUnsupported),
+            Err(DecodeError::HeAacPsUnsupported) => Err(DecodeError::HeAacPsUnsupported),
             _ => {
                 // 检出 SBR 扩展：标称帧长与输出采样率按 2× 记（解析失败按 turnoff 纯上采样）。
                 self.nominal_samples = SBR_FRAME_SAMPLES;

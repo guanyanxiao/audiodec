@@ -29,7 +29,9 @@ fn classified(err: DecodeError) -> bool {
             | DecodeError::NotOpen
             | DecodeError::NotAac
             | DecodeError::HeaderNotFound
-            | DecodeError::HeAacUnsupported
+            | DecodeError::HeAacSbrUnsupported
+            | DecodeError::HeAacPsUnsupported
+            | DecodeError::AacProfileUnsupported
     )
 }
 

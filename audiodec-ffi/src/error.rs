@@ -60,8 +60,15 @@ pub mod reason {
     pub const SEEK_UNSUPPORTED: &str = "seek_unsupported";
     /// 内部错误（含 panic 被捕获）。
     pub const INTERNAL: &str = "internal";
-    /// HE-AAC（SBR/PS）未支持，与一般 `format_not_implemented` 区分（09 C-51）。
+    /// 历史值（1.2.0 及以前）；1.3.0 起本库不再发出，仅保留常量供兼容查询（09 C-51 v4 §五）。
+    #[allow(dead_code)]
     pub const HE_AAC_UNSUPPORTED: &str = "he_aac_unsupported";
+    /// HE-AAC SBR 路径未支持（09 C-51 v4 §五）。
+    pub const HE_AAC_SBR_UNSUPPORTED: &str = "he_aac_sbr_unsupported";
+    /// HE-AACv2 PS 未支持（09 C-51 v4 §五）。
+    pub const HE_AAC_PS_UNSUPPORTED: &str = "he_aac_ps_unsupported";
+    /// 其余 AAC profile / 配置不支持（Main/SSR/LTP/ADIF 等）。
+    pub const AAC_PROFILE_UNSUPPORTED: &str = "aac_profile_unsupported";
 }
 
 use audiodec_core::DecodeError;
@@ -81,6 +88,36 @@ pub fn map_decode(err: DecodeError) -> (i32, &'static str) {
         DecodeError::NotAac => (UNSUPPORTED, reason::FORMAT_NOT_IMPLEMENTED),
         DecodeError::HeaderNotFound => (INVALID_DATA, reason::INVALID_DATA),
         DecodeError::Internal => (INTERNAL, reason::INTERNAL),
-        DecodeError::HeAacUnsupported => (UNSUPPORTED, reason::HE_AAC_UNSUPPORTED),
+        DecodeError::HeAacSbrUnsupported => (UNSUPPORTED, reason::HE_AAC_SBR_UNSUPPORTED),
+        DecodeError::HeAacPsUnsupported => (UNSUPPORTED, reason::HE_AAC_PS_UNSUPPORTED),
+        DecodeError::AacProfileUnsupported => (UNSUPPORTED, reason::AAC_PROFILE_UNSUPPORTED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audiodec_core::DecodeError;
+
+    #[test]
+    fn three_tier_reason_codes_and_abi() {
+        // 09 C-51 v4 §五：ABI 状态码仍 UNSUPPORTED；reason_code 为稳定字符串契约。
+        let cases = [
+            (DecodeError::HeAacSbrUnsupported, "he_aac_sbr_unsupported"),
+            (DecodeError::HeAacPsUnsupported, "he_aac_ps_unsupported"),
+            (
+                DecodeError::AacProfileUnsupported,
+                "aac_profile_unsupported",
+            ),
+        ];
+        for (err, want) in cases {
+            let (code, reason) = map_decode(err);
+            assert_eq!(code, UNSUPPORTED);
+            assert_eq!(reason, want);
+            assert_eq!(err.as_str(), want);
+        }
+        // 非 AAC 的通用 unsupported 仍映射 format_not_implemented。
+        let (code, reason) = map_decode(DecodeError::Unsupported);
+        assert_eq!((code, reason), (UNSUPPORTED, "format_not_implemented"));
     }
 }
