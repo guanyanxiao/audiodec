@@ -935,6 +935,25 @@ fn asc_explicit_aot29_parses_nested_lc_and_opens() {
 }
 
 #[test]
+fn asc_explicit_aot29_with_nested_non_lc_is_rejected() {
+    // AOT=29(11101) ext_sfi=4(0100) → nested AOT=5(00101)：只接受内嵌 LC(AOT=2)。
+    let asc = vec![0xEAu8, 0x15, 0x00, 0x00];
+    let spec = Spec {
+        sizes: vec![16, 16],
+        chunks: vec![2],
+        stts: vec![(2, 1024)],
+        asc_override: Some(asc),
+        ..Spec::default()
+    };
+    let data = build_mp4(&spec);
+    let mut dec = Mp4AacDecoder::new();
+    assert_eq!(
+        dec.open(Box::new(bytes(&data))).unwrap_err(),
+        DecodeError::AacProfileUnsupported
+    );
+}
+
+#[test]
 fn asc_sync_extension_ps_not_present_is_accepted() {
     // 同 ASC 但 psPresentFlag=0：仅 SBR 信令，open 不因 PS 拒收。
     let asc = vec![0x13u8, 0x88, 0x56, 0xE5, 0xA5, 0x48, 0x00];

@@ -212,6 +212,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
+          components: rustfmt, clippy
       - uses: actions/cache@v4
         with:
           path: /tmp/aacref
@@ -236,6 +237,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
+          components: rustfmt, clippy
       - uses: actions/cache@v4
         with:
           path: /tmp/aacref
