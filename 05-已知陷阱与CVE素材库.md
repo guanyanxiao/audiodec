@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.46
+**版本**：v1.47
 **生效日期**：2026-12-21
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -821,6 +821,7 @@
 | 版本 | 日期 | 条款 | 变更摘要 | 依据 |
 |---|---|---|---|---|
 | v1.46 | 2026-12-21 | 第十编 T117 基线口径；T109 三档关联 | T117 主基线改为 ffmpeg n7.1 `decode_ref`（he.mp4 抽 ADTS 162,606 B）：整体 SNR 131.38 dB、maxabs 7.75e-7、0–11.025k/A/B/C 132.56/118.78/112.15/93.64 dB、能量比 0.00 dB；4.4.2 CLI 交叉 131.33 dB/6.56e-7；参考离散度 4.4.2 vs n7.1 138.30 dB、A/B/C 123.22/117.49/99.44 dB；1.3.0 三档 reason 落地（`he_aac_sbr_unsupported`/`he_aac_ps_unsupported`/`aac_profile_unsupported`，旧 `he_aac_unsupported` 停发），244 测试过 | ffmpeg 4.4.2 CLI + n7.1 `decode_ref` 实测；09 v1.43；02 v1.8 |
+| v1.47 | 2026-12-21 | T114 覆盖面与 CI smoke 数修正 | CI `ci.yml` matrix 实为五个 target（wav/flac/mp3/aac/decode_probe）；1.3.0 三档错误变体已写入全部五个 `classified()` 白名单（`mp3_decode` 曾漏改并由 CI `50718972769` 的 fuzz smoke 抓出） | `.github/workflows/ci.yml` L212；CI `50718972769`；本地五个 `-runs=500` 全过 |
 | v1.45 | 2026-12-21 | 第十编 T117 | T117 定位并修复：`sqrt_f32(0)` 返回 0，SBR 恢复噪声底；he.mp4 对拍整体 SNR 27.48→131.38 dB、最大绝对差 7.75e-7；分带 0–11.025k/A/B/C 132.56/118.78/112.15/93.64 dB，241 测试过；门禁 v4 分带阈值与逐样本黄金仍待落地 | `b11efff`；`cargo test --workspace --offline`；ffmpeg n7.1 对拍 |
 | v1.0 | 2026-12-16 | — | T1-T28 初版 | — |
 | v1.1 | 2026-12-16 | 全文 | 引入证据分级 `[V]/[I]/[U]`；**推翻 T20/T21**（帧头 code=0 是继承而非错误）；新增 T29-T38；原 8 条无法核实的 CVE/issue 降级 `[U]` 并保留行为；新增已核实 CVE 表（14 条 + 2 条间接）；新增 FLAC CRC 策略（T31/C-25） | C-09 C-12 C-19 C-25 |
@@ -982,7 +983,7 @@
   - `fuzz smoke (aac_decode)`：`panicked at fuzz_targets/aac_decode.rs:69: decode_block 返回未分类错误: HeAacUnsupported`。
 - 成因：`fuzz/` 是**独立 crate**（`Cargo.toml` 注释：cargo-fuzz 目标必须脱离 workspace，依赖 libfuzzer-sys 的 nightly 工具链），`members` 只有 core/io/ffi/cli/xtask。因此 `cargo clippy --workspace --all-targets` **根本不编译 fuzz 目标**——本地绿与 CI 绿之间有一个结构性缺口。
 - 判据（事前约束，硬）：**引入枚举变体或错误变体的那一笔，必须同时改完所有 `match` 站点，包括脱离 workspace 的 fuzz crate**；不得把 fuzz 分支的补齐留到"门禁那一笔"。CI 已挂四个 fuzz smoke（3 分钟档），但那是在推送后才发现，返工代价是三轮红灯。
-- 覆盖面（已核）：`fuzz/fuzz_targets/` 下 **5 个 target 全都有 `classified()` 白名单**——`aac_decode`、`decode_probe`、`flac_decode`、`wav_decode`、`mp3_decode`，同一风险齐全；其中 `mp3_decode` **不在 CI 的四个 fuzz smoke 里**（CI 只跑 flac/aac/wav/decode_probe），本地短跑是它唯一的自动防线。
+- 覆盖面（已核）：`fuzz/fuzz_targets/` 下 **5 个 target 全都有 `classified()` 白名单**——`aac_decode`、`decode_probe`、`flac_decode`、`wav_decode`、`mp3_decode`，同一风险齐全；其中 `mp3_decode` **CI 五个 fuzz smoke（wav/flac/mp3/aac/decode_probe）全部覆盖**；本地短跑用于快速前移。1.3.0 拆分三档错误变体时，`mp3_decode` 白名单因未同步被 CI smoke 实测抓出（ADIF → `AacProfileUnsupported`），已补齐五个 target 的白名单。
 - 检测手段（未做到时）：
   1. `cargo check --manifest-path fuzz/Cargo.toml --offline --bins`——编译期，一次覆盖全部 5 个 target，挡 `match` 不穷尽与签名漂移（离线，约 7 s）；
   2. 运行期短跑，统一 `-runs=500`（`-runs` 是最小值，种子语料会先各跑一遍），实测：

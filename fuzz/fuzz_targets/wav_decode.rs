@@ -19,6 +19,9 @@ fn classified(err: DecodeError) -> bool {
             | DecodeError::InvalidArg
             | DecodeError::LimitExceeded
             | DecodeError::NotOpen
+            | DecodeError::HeAacSbrUnsupported
+            | DecodeError::HeAacPsUnsupported
+            | DecodeError::AacProfileUnsupported
     )
 }
 

@@ -69,7 +69,7 @@ cargo check --manifest-path fuzz/Cargo.toml --offline --bins
 cargo fuzz run decode_probe -- -runs=500
 cargo fuzz run aac_decode -- -runs=500
 cargo fuzz run flac_decode -- -runs=500
-cargo fuzz run mp3_decode -- -runs=500   # 不在 CI 四个 smoke 内，本地是唯一防线
+cargo fuzz run mp3_decode -- -runs=500   # CI 五个 smoke 之一
 cargo fuzz run wav_decode -- -runs=500
 # C-51 证据素材下载 + sha256 校验（CI 同名 job：evidence-c51）
 bash tools/evidence/fetch_c51.sh /tmp/c51-evidence
