@@ -514,6 +514,12 @@ fn decoder_seek_past_end_clamps_to_total() {
     let mut d = open_mp3(data);
     let total = d.get_total_frames().expect("Xing 时长");
     assert_eq!(d.seek(total + 1000).expect("越界 seek"), total);
+    let mut eof = [0.0f32; 8];
+    assert_eq!(d.read_f32(&mut eof).expect("EOF"), 0);
+    // clamp 到 EOF 后仍必须能回退（09 C-55 裁定 1 的同类回归）。
+    assert_eq!(d.seek(0).expect("EOF 后回退"), 0);
+    assert_eq!(d.get_position(), 0);
+    assert!(d.read_f32(&mut eof).expect("回退后读取") > 0);
 }
 
 #[test]
@@ -657,7 +663,7 @@ fn frame_offsets(data: &[u8]) -> Vec<usize> {
 #[test]
 fn decoder_resyncs_after_garbage_between_frames() {
     let data = SEEKS_SEEDS[0].1;
-    let (all, _, _) = decode_all(data);
+    let (all, nch, _) = decode_all(data);
     let offs = frame_offsets(data);
     assert!(offs.len() > 10, "种子帧数不足");
     let cut = offs[6];
@@ -676,6 +682,11 @@ fn decoder_resyncs_after_garbage_between_frames() {
         got.extend_from_slice(&buf[..n]);
     }
     assert_eq!(got.len(), all.len(), "插垃圾不应丢帧或补帧");
+    assert_eq!(
+        d.get_position(),
+        (got.len() / nch) as u64,
+        "重同步不得把垃圾字节计入 position"
+    );
     let tail = 8192.min(got.len());
     for (i, (&g, &s)) in got[got.len() - tail..]
         .iter()

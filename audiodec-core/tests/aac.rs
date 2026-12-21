@@ -201,6 +201,28 @@ fn lead_in_junk_before_intact_stream_is_skipped() {
 }
 
 #[test]
+fn lead_in_scan_limit_is_64k() {
+    const LEAD: usize = 64 * 1024;
+    // 阈值内（64 KiB - 1）仍可跳过并完整解码。
+    let mut just = vec![0u8; LEAD - 1];
+    just.extend_from_slice(S_44K_192K);
+    let frames = AdtsFrames::new(&just).expect("64 KiB - 1 前导应可跳过");
+    assert_eq!(frames.lead_in_skipped(), LEAD - 1);
+    assert_eq!(frames.count(), 45);
+
+    // 恰好在 64 KiB 外：不越界扫描，判 NotAac（09 C-30 第 10 项 / C-55 裁定 6）。
+    let mut over = vec![0u8; LEAD];
+    over.extend_from_slice(S_44K_192K);
+    assert_eq!(AdtsFrames::new(&over).err(), Some(DecodeError::NotAac));
+    let mut dec = AacDecoder::new();
+    assert_eq!(
+        dec.open(Box::new(BytesSource::new(std::sync::Arc::from(over))))
+            .err(),
+        Some(DecodeError::NotAac)
+    );
+}
+
+#[test]
 fn garbage_without_sync_is_not_aac() {
     // 整条流没有任何同步字：这是「不是 AAC」，不是「窗口不够」（错误类型必须可区分）。
     let junk = vec![0x5Au8; 4096];
@@ -1603,6 +1625,22 @@ fn decoder_stops_at_truncated_tail() {
 }
 
 #[test]
+fn decoder_resync_past_garbage_keeps_position_equal_to_output() {
+    let data = S_44K_192K;
+    let hdr = parse_header(data).expect("首帧头");
+    let cut = hdr.frame_len;
+    let mut broken = data.get(..cut).expect("首帧").to_vec();
+    broken.extend_from_slice(&[0xAA; 32]);
+    broken.extend_from_slice(data.get(cut..).expect("余帧"));
+    let mut dec = open_aac(&broken);
+    let (got, err) = read_all_f32(&mut dec);
+    assert!(err.is_none(), "垃圾后应重同步：{err:?}");
+    assert_eq!(got, direct_pcm(data), "重同步不得丢帧或补样点");
+    assert_eq!(dec.get_position(), (got.len() / 2) as u64);
+    assert_eq!(dec.get_position(), 45 * 1024);
+}
+
+#[test]
 fn decoder_close_frees_and_is_idempotent() {
     let mut dec = open_aac(S_44K_192K);
     dec.close().expect("close");
@@ -1770,6 +1808,16 @@ fn latm_probe_recognises_stream() {
 }
 
 #[test]
+fn probe_does_not_scan_lead_in_before_latm() {
+    // C-55 裁定 6：probe 只从起点（或 ID3v2 后）识别容器，不引入 LEAD_IN_SCAN。
+    let latm = adts_to_latm(S_44K_128K, 20);
+    let mut junk = vec![0u8; 4096];
+    junk.extend_from_slice(&latm);
+    let mut src = BytesSource::new(std::sync::Arc::from(junk));
+    assert!(probe(&mut src).is_err(), "前导垃圾不应被 probe 扫描跳过");
+}
+
+#[test]
 fn latm_seek_matches_sequential() {
     let latm = adts_to_latm(S_44K_128K, 20);
     let expect = direct_pcm(S_44K_128K);
@@ -1811,6 +1859,26 @@ fn latm_truncated_tail_ends_cleanly() {
     assert!(err.is_none(), "尾部截断不报错：{err:?}");
     assert!(!got.is_empty());
     assert!(got.len() < direct_pcm(S_44K_128K).len(), "最后一帧应被丢弃");
+}
+
+#[test]
+fn latm_unaligned_payload_tail_truncation_drops_only_last_frame() {
+    // payload 紧接 PayloadLengthInfo、不补对齐位；从最后一帧尾部截 1 字节时，
+    // 只丢尾帧，前面完整帧必须与 ADTS 顺序解码逐位相同。
+    let latm = adts_to_latm(S_44K_128K, 20);
+    let starts = latm_frame_starts(&latm);
+    assert!(starts.len() > 2, "至少 3 帧");
+    let last = *starts.last().expect("最后一帧起点");
+    assert!(last > 0);
+    let cut = latm.len() - 1;
+    assert!(cut > last, "截断必须落在最后一帧内部");
+    let mut dec = open_aac(&latm[..cut]);
+    let (got, err) = read_all_f32(&mut dec);
+    assert!(err.is_none(), "非字节对齐尾帧截断应干净结束：{err:?}");
+    let complete = starts.len() - 1;
+    let expect = direct_pcm(S_44K_128K);
+    assert_eq!(got.len(), complete * 1024 * 2);
+    assert_eq!(got, expect[..got.len()]);
 }
 
 #[test]
@@ -2141,5 +2209,28 @@ fn latm_explicit_he_aac_config_drift_mid_stream_rejected() {
     let mut dec = open_aac(&stream);
     let (got, err) = read_all_f32(&mut dec);
     assert!(!got.is_empty(), "换配置前的首帧照常交付");
+    assert_eq!(err, Some(DecodeError::Unsupported));
+}
+
+#[test]
+fn latm_explicit_ps_config_drift_mid_stream_rejected() {
+    // 首帧显式 AOT=29（PS），后续帧换回 AOT=2：即使空 payload 不产样点，
+    // 配置比较也必须包含 ps_signaled，读到第二帧时明确 Unsupported。
+    let mut stream = Vec::new();
+    for n in 0..2u8 {
+        let mut w = BitWriter::new();
+        put_config_aot(&mut w, if n == 0 { 29 } else { 2 }, 7, 1, 4, 2);
+        put_payload_len(&mut w, 0);
+        let body = w.finish();
+        stream.push(0x56);
+        stream.push(0xE0 | ((body.len() >> 8) as u8 & 0x1F));
+        stream.push((body.len() & 0xFF) as u8);
+        stream.extend_from_slice(&body);
+    }
+    let mut dec = open_aac(&stream);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    let (got, err) = read_all_f32(&mut dec);
+    assert!(got.is_empty());
     assert_eq!(err, Some(DecodeError::Unsupported));
 }
