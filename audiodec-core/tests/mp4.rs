@@ -1027,3 +1027,41 @@ fn he_mp4_decodes_sbr_to_doubled_rate() {
     assert_eq!(total, 879_866 * 2);
     assert!(peak > 0.1 && peak < 4.0, "峰值异常: {peak}");
 }
+
+#[test]
+fn he_mp4_backward_seek_keeps_doubled_rate_and_samples() {
+    // 1.4.1 回归：HE-AAC 回退 seek 触发 restart 后，采样率必须仍为 44,100，
+    // 且落点样本与顺序解码一致（MP4 外层经合成 ADTS 走 AacDecoder.restart）。
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(HE_MP4))).expect("he.mp4 open");
+    assert_eq!(dec.get_pcm_format().sample_rate, 44_100);
+    let mut first = vec![0.0f32; 4096 * 2];
+    let mut got = 0usize;
+    while got < first.len() {
+        let n = dec.read_f32(&mut first[got..]).expect("read first");
+        assert!(n > 0);
+        got += n;
+    }
+    let landed = dec.seek(100).expect("backward seek");
+    assert_eq!(landed, 100);
+    let fmt = dec.get_pcm_format();
+    assert_eq!((fmt.sample_rate, fmt.channels), (44_100, 2));
+    let mut after = vec![0.0f32; 1000 * 2];
+    let mut got2 = 0usize;
+    while got2 < after.len() {
+        let n = dec.read_f32(&mut after[got2..]).expect("read after seek");
+        assert!(n > 0);
+        got2 += n;
+    }
+    let start = 100 * 2;
+    let want = &first[start..start + after.len()];
+    let mut max_diff = 0f32;
+    for (a, b) in after.iter().zip(want.iter()) {
+        max_diff = max_diff.max((a - b).abs());
+    }
+    assert!(
+        max_diff <= 1e-5,
+        "回退 seek 后样本偏差过大: max_diff={max_diff}"
+    );
+    assert_eq!(dec.get_position(), 1100);
+}
