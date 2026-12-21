@@ -100,3 +100,5 @@
 2026-12-20	wav_decode	GitHub Actions run 50604046924（手动 dispatch，单 job 3601s）	3601	18:51:04Z→19:52:10Z 正常结束、零 crash、零 artifact
 2026-12-20	decode_probe	GitHub Actions run 50604046924（手动 dispatch，单 job 3601s）	3601	18:51:00Z→19:51:54Z 正常结束、零 crash、零 artifact
 2026-12-20	全项目	G4 累计快照（259200s 目标）	450830	上一快照 414,159 + 本轮手动 run 50604046924 的 36,010（mp3/flac 各 14,404 + wav/decode_probe 各 3,601）+ 既有 661 s 口径差（xtask 说明的"未计入预算"小额烟测被照加）= 450,830/259,200（173.9%）；aac 本轮 14,404 单列 M3.5（累计 86,516），不进 G4
+2026-12-21	decode_probe	云主机 Linux nightly，本地 ad-hoc（1.7.0 种子批次 523112d：新增 AOT=5/29/漂移 LOAS、MP4 elst/box 异常共 7 份种子）	0	2,945 次执行（先跑完全部种子语料）、exit 0、零 crash、零 artifact、新单元 0；本地单跑按规则不计入预算
+2026-12-21	wav_decode	云主机 Linux nightly，本地 ad-hoc（1.7.0 种子批次 523112d：新增 ADPCM 坏块头/截断/正例共 4 份种子）	0	500 次执行、exit 0、零 crash、零 artifact、新单元 7；本地单跑按规则不计入预算
