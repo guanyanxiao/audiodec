@@ -1,7 +1,7 @@
 # 音频解码器 · 已知陷阱与 CVE 素材库
 **文档编号**：05
 **文档状态**：APPEND-ONLY 活文档（只增不改，废弃标 `RETIRED`；M0 基线已签字 2026-12-16，见 00 8.4）
-**版本**：v1.49
+**版本**：v1.50
 **生效日期**：2026-12-21
 **维护者**：GYX
 **关联**：01 第十编（索引）、07（正向规则）、09（裁定）
@@ -1041,7 +1041,7 @@
 ### T119 WAV ADPCM 三个实测坑：MS 立体声块头不是每声道连续 7 字节、块帧数必须与 `block_align` 公式互验、`fact` 可能位于 `data` 之后（2026-12-21，1.5.0） `[V]`
 
 - 现象 1（MS 立体声块头布局）：最初按「每声道连续 7 字节（predictor/idelta/sample1/sample2）」解析 `ms_stereo` 第二块时，predictor=7 越界 → `InvalidData`。规范的实际布局是**按字段分声道**：`predictor[2]`（4 字节）、`idelta[2]`（4 字节）、`sample1[2]`（4 字节）、`sample2[2]`（4 字节），共 14 字节；单声道才是顺序 7 字节。修正后 4 份固定样本与 ffmpeg 4.4.2 逐字节相同。
-- 现象 2（块容量与 `wSamplesPerBlock`）：MS 为 `2 + 2*(block_align-7*ch)/ch`、IMA 为 `1 + 8*((block_align-4*ch)/(4*ch))`，与 ffmpeg 解码分帧一致；若只信头里的 `wSamplesPerBlock` 而不互验，坏头文件会多算/少算帧且尾块越界。1.5.0 在 `open` 严格校验，不符 → `InvalidData`。
+- 现象 2（块容量与 `wSamplesPerBlock`）：MS 为 `2 + (block_align-7*ch)*2/ch`（须先乘后除；原写法先除后乘在立体声奇数数据字节时少算 1 帧，经 DeepSeek 独立审查指出后修正并加 `block_align=15` 用例）、IMA 为 `1 + 8*((block_align-4*ch)/(4*ch))`，与 ffmpeg 解码分帧一致；若只信头里的 `wSamplesPerBlock` 而不互验，坏头文件会多算/少算帧且尾块越界。1.5.0 在 `open` 严格校验，不符 → `InvalidData`。
 - 现象 3（`fact` 位置）：`fact` 是 WAV 可选 chunk，按规范应在 `data` 之前，但现实中存在写在 `data` 之后的文件；当前解析在遇到 `data`（且 fmt 已就绪）时结束，因此 `fact` 在后或缺失时按块容量估算（含末块填充，与 ffmpeg 同口径），已在 09 C-53 写明为已知限制。
-- 实测：4 份 ffmpeg 4.4.2 样本（44.1 kHz，0.11 s，MS/IMA × mono/stereo）帧数 6,108 / 5,060 / 6,123 / 5,085，逐字节对拍；`tests/wav_adpcm.rs` 11 例覆盖 seek、流式、fact 裁剪、坏块头与不支持形态；本地 258 测试全绿。
+- 实测：4 份 ffmpeg 4.4.2 样本（44.1 kHz，0.11 s，MS/IMA × mono/stereo）帧数 6,108 / 5,060 / 6,123 / 5,085，逐字节对拍；`tests/wav_adpcm.rs` 12 例覆盖 seek、流式、fact 裁剪、坏块头、奇数 block_align 与不支持形态；本地 259 测试全绿。
 - 必守：压缩格式的块头布局以规范字段顺序为准，不能凭单声道样例类推；块内帧数必须由块大小公式推导后与头字段互验。

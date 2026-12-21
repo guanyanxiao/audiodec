@@ -987,12 +987,13 @@ fn adpcm_header_len(adpcm: Adpcm, channels: usize) -> Result<usize, DecodeError>
 /// 完整块应输出的帧数（与 `wSamplesPerBlock` 校验）。
 fn adpcm_block_frames(adpcm: Adpcm, channels: usize, block: usize) -> Option<usize> {
     let header = adpcm_header_len(adpcm, channels).ok()?;
-    if channels == 0 || block <= header {
+    if channels == 0 || block < header {
         return None;
     }
     let body = block - header;
     match adpcm {
-        Adpcm::Ms => 2usize.checked_add((body / channels).checked_mul(2)?),
+        // 先乘后除，避免立体声奇数数据字节先除后乘丢 1 帧。
+        Adpcm::Ms => 2usize.checked_add(body.checked_mul(2)? / channels),
         Adpcm::Ima => {
             let group = channels.checked_mul(4)?;
             1usize.checked_add((body / group).checked_mul(8)?)
@@ -1015,8 +1016,8 @@ fn adpcm_partial_frames(adpcm: Adpcm, channels: usize, block: usize, rem: usize)
     let body = rem - header;
     match adpcm {
         Adpcm::Ms => {
-            let groups = body.checked_div(channels).unwrap_or(0);
-            2usize.saturating_add(groups.saturating_mul(2))
+            let frames = body.saturating_mul(2) / channels;
+            2usize.saturating_add(frames)
         }
         Adpcm::Ima => {
             let group = channels.saturating_mul(4);

@@ -375,3 +375,45 @@ fn adpcm_rejects_unsupported_shapes() {
     let wav = build_wav(&[(b"fmt ", fmt), (b"data", vec![0u8; 9])]);
     assert_eq!(open_bytes(wav).err(), Some(DecodeError::Unsupported));
 }
+
+#[test]
+fn adpcm_accepts_stereo_ms_odd_block_and_header_only_ima() {
+    // 立体声 MS：block_align=15（14 字节头 + 1 数据字节）→ 2 + 1 = 3 帧。
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&0x0002u16.to_le_bytes());
+    fmt.extend_from_slice(&2u16.to_le_bytes());
+    fmt.extend_from_slice(&8000u32.to_le_bytes());
+    fmt.extend_from_slice(&4000u32.to_le_bytes());
+    fmt.extend_from_slice(&15u16.to_le_bytes());
+    fmt.extend_from_slice(&4u16.to_le_bytes());
+    fmt.extend_from_slice(&8u16.to_le_bytes());
+    fmt.extend_from_slice(&3u16.to_le_bytes());
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&256i16.to_le_bytes());
+    fmt.extend_from_slice(&0i16.to_le_bytes());
+    let mut block = Vec::new();
+    block.extend_from_slice(&[0, 0]); // predictor[2]
+    block.extend_from_slice(&16i16.to_le_bytes()); // idelta[0]
+    block.extend_from_slice(&16i16.to_le_bytes()); // idelta[1]
+    block.extend_from_slice(&100i16.to_le_bytes()); // sample1[0]
+    block.extend_from_slice(&200i16.to_le_bytes()); // sample1[1]
+    block.extend_from_slice(&50i16.to_le_bytes()); // sample2[0]
+    block.extend_from_slice(&150i16.to_le_bytes()); // sample2[1]
+    block.push(0x00);
+    let wav = build_wav(&[(b"fmt ", fmt), (b"data", block)]);
+    let mut d = open_bytes(wav).expect("open stereo ms odd block");
+    assert_eq!(d.get_total_frames(), Some(3));
+    let mut out = [0i16; 8];
+    assert_eq!(d.read_i16(&mut out).expect("read"), 6);
+    assert_eq!(&out[..6], &[50, 150, 100, 200, 100, 200]);
+
+    // IMA：block_align=4（仅 4 字节头）→ wSamplesPerBlock=1，输出头里的 predictor。
+    let mut ima_block = Vec::new();
+    ima_block.extend_from_slice(&321i16.to_le_bytes());
+    ima_block.extend_from_slice(&0u16.to_le_bytes());
+    let wav = build_wav(&[(b"fmt ", ima_fmt(4, 1)), (b"data", ima_block)]);
+    let mut d = open_bytes(wav).expect("open header-only ima block");
+    assert_eq!(d.get_total_frames(), Some(1));
+    assert_eq!(d.read_i16(&mut out).expect("read"), 1);
+    assert_eq!(out[0], 321);
+}
