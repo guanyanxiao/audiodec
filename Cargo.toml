@@ -5,7 +5,7 @@ members = ["audiodec-core", "audiodec-io", "audiodec-ffi", "audiodec", "xtask"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 # 实测下限：1.87 因 slice_as_chunks 未稳定失败，1.88 全 workspace check 通过。
 rust-version = "1.88"
