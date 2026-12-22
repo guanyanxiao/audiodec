@@ -4,7 +4,7 @@
 
 **当前发布版本：1.8.0**（C-56：fragmented MP4 扩展，单音轨、可 seek、自包含文件的 AAC-LC 与 ALAC；新增 `mvex/trex`、`moof/traf/tfhd/tfdt/trun`、`sidx` 跳过与 mdat 范围校验；新增 5 例测试、4 份夹具与 3 份 fuzz 种子，本地 **282 测试**全绿、CI 21/21）。1.7.0：宿主契约修复与边界回归（C-55）；1.6.0：LATM/LOAS 与 MP4 显式 HE-AAC AOT=5/29 配置（C-54）；1.5.0：WAV MS/IMA ADPCM 4-bit；1.4.1：HE-AAC 回退 seek 采样率修复；1.4.0：C-51 HE-AAC v2 PS 解码。
 
-**当前状态**：1.8.0 已实现并进入发布收口，C-56 fragmented MP4 扩展（单音轨、可 seek、自包含 AAC-LC/ALAC）随本版交付；本地 **282 测试**全绿。格式探测、解码、seek、MP4/ALAC（含 fMP4）、WAV ADPCM、HE-AAC SBR/PS 与 LATM/MP4 显式 AOT=5/29 均已接入统一入口与 C ABI。逐版本动机、做法、证据与遗留见 `10-演进史与路线图.md`；文档地图见 `00-立项总纲与文档地图.md`。
+**当前状态**：1.8.0 已发布收口，C-56 fragmented MP4 扩展（单音轨、可 seek、自包含 AAC-LC/ALAC）随本版交付；本地 **282 测试**全绿，Release 7 端包与 `.sha256` 已复核。格式探测、解码、seek、MP4/ALAC（含 fMP4）、WAV ADPCM、HE-AAC SBR/PS 与 LATM/MP4 显式 AOT=5/29 均已接入统一入口与 C ABI。逐版本动机、做法、证据与遗留见 `10-演进史与路线图.md`；文档地图见 `00-立项总纲与文档地图.md`。
 
 FLAC 对拍证据（Linux，参考 `flac 1.3.3`）：
 - **bit-exact**：36 个码流 × 逐字节比对 **36/36 全等**。覆盖 8/16/24 bit、1/2/6 声道、`-0`/`-5`/`-8 -e -p -l 12` 三档、blocksize 16 与 4608、带与不带 SEEKTABLE、静音/满量程交替/低幅 16 bit/白噪/正弦。
