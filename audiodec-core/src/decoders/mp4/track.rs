@@ -7,7 +7,8 @@
 //! - `alac`：24 字节 `ALACSpecificConfig`（magic cookie）；
 //! - `stsc` 多段、多 chunk、`stco`/`co64`、`stts` 多段、`elst` 首项 `media_time`；
 //! - `mdhd.timescale` 必须等于采样率（否则拼接不出整数帧，见 09 C-50 实现期收窄）；
-//! - fragmented MP4（`moof`/`mvex`）先拒；CAF 里的 ALAC 不在本轮。
+//! - fragmented MP4（09 C-56）：`moov/mvex` + 单个音轨的可 seek 自包含 `moof` 分片；
+//!   CAF 里的 ALAC、ALAC 多声道/20/32 bit 仍不在本轮。
 
 use alloc::vec::Vec;
 
@@ -30,10 +31,13 @@ const MAX_ENTRIES: u32 = 1 << 16;
 const SAMPLE_ENTRY_PREFIX: usize = 36;
 /// `ALACSpecificConfig` 长度。
 pub const ALAC_COOKIE_LEN: usize = 24;
+/// fMP4 `mvex` 里的 `trex` 条目上限。
+const MAX_TREX: usize = 64;
 
 /// `ftyp` 允许的 major brand（容器认得即可，编解码另判）。
-const BRANDS: [FourCC; 8] = [
-    *b"isom", *b"iso2", *b"mp41", *b"mp42", *b"M4A ", *b"M4B ", *b"qt  ", *b"dash",
+const BRANDS: [FourCC; 10] = [
+    *b"isom", *b"iso2", *b"iso5", *b"iso6", *b"mp41", *b"mp42", *b"M4A ", *b"M4B ", *b"qt  ",
+    *b"dash",
 ];
 
 /// ALAC 的 `ALACSpecificConfig`（magic cookie，24 字节）。
@@ -218,18 +222,43 @@ impl Mp4AudioTrack {
     }
 }
 
+/// `mvex/trex` 默认值（09 C-56）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrexDefaults {
+    track_id: u32,
+    duration: u32,
+    size: u32,
+}
+
+/// `tfhd` 解析结果（09 C-56）。
+struct Tfhd {
+    track_id: u32,
+    base_data_offset: Option<u64>,
+    default_duration: Option<u32>,
+    default_size: Option<u32>,
+}
+
 /// 解析期收集的原始表（`Probe` 模式下除 `codec` 外全为空）。
 #[derive(Default)]
 pub(crate) struct RawTrack {
     pub(crate) codec: Option<Mp4Codec>,
     pub(crate) timescale: u32,
     pub(crate) handler: Option<FourCC>,
+    pub(crate) track_id: u32,
     pub(crate) sample_count: u32,
     pub(crate) sizes: Vec<u32>,
     pub(crate) stts: Vec<(u32, u32)>,
     pub(crate) stsc: Vec<(u32, u32)>,
     pub(crate) chunks: Vec<u64>,
     pub(crate) media_time: i64,
+    /// `moov/mvex` 存在，按 fragmented MP4 解析。
+    pub(crate) fragmented: bool,
+    /// 当前音轨在 `mvex/trex` 中的默认值。
+    pub(crate) trex: Option<TrexDefaults>,
+    /// 已累计的分片样本时长（用于 `tfdt` 连续性校验，不扣 `elst` priming）。
+    pub(crate) frag_units: u64,
+    /// 上次见到的 `tfdt` 及其出现时的累计样本时长。
+    pub(crate) tfdt_last: Option<(u64, u64)>,
 }
 
 /// 解一个 MP4 文件，产出容器层音轨。
@@ -388,7 +417,7 @@ impl Mp4AudioTrack {
     }
 }
 
-/// 顶层走查：`ftyp` → `moov`（→ `mdat` 记录区间）。
+/// 顶层走查：`ftyp` → `moov`（→ `mdat` / `moof` 记录区间，09 C-56）。
 fn walk_file(src: &mut dyn AudioSource, want_tables: bool) -> Result<RawTrack, DecodeError> {
     let seekable = src.is_seekable();
     let end = if seekable {
@@ -404,9 +433,10 @@ fn walk_file(src: &mut dyn AudioSource, want_tables: bool) -> Result<RawTrack, D
     };
     let mut cur = Cursor::new(src, 0, end);
     let mut raw = RawTrack::default();
-    let mut mdat: Option<(u64, u64)> = None;
+    let mut mdats: Vec<(u64, u64)> = Vec::new();
     let mut seen_ftyp = false;
     let mut seen_moov = false;
+    let mut seen_moof = false;
     while let Some(head) = cur.next_box(end)? {
         match &head.typ {
             b"ftyp" => {
@@ -415,14 +445,16 @@ fn walk_file(src: &mut dyn AudioSource, want_tables: bool) -> Result<RawTrack, D
                 seen_ftyp = true;
             }
             b"moov" => {
-                if !seen_ftyp {
-                    // moov 之前没有 ftyp：不是本库认的 MP4 布局。
+                if seen_moov || !seen_ftyp {
                     return Err(DecodeError::InvalidData);
                 }
                 parse_moov(&mut cur, &head, &mut raw, want_tables)?;
                 seen_moov = true;
                 if !seekable {
-                    // 不可 seek：拿到 moov 就结束，不读 mdat（不做边下边解析）。
+                    // 不可 seek：非分片拿到 moov 就结束；fMP4 求索引需要整文件，直接拒。
+                    if raw.fragmented && want_tables {
+                        return Err(DecodeError::Unsupported);
+                    }
                     break;
                 }
             }
@@ -431,13 +463,28 @@ fn walk_file(src: &mut dyn AudioSource, want_tables: bool) -> Result<RawTrack, D
                     // moov 在 mdat 之后且源不可 seek（09 C-50 第 5 项）。
                     return Err(DecodeError::Unsupported);
                 }
-                mdat = Some((head.body_start, head.end()));
+                mdats.push((head.body_start, head.end()));
                 cur.skip_body(&head)?;
             }
-            b"moof" | b"mvex" | b"styp" => {
-                // fragmented MP4：先拒（09 C-50 第 5 项）。
+            b"moof" => {
+                if !seen_moov {
+                    return Err(DecodeError::Unsupported);
+                }
+                if !want_tables {
+                    cur.skip_body(&head)?;
+                } else {
+                    if !seekable || !raw.fragmented {
+                        return Err(DecodeError::Unsupported);
+                    }
+                    parse_moof(&mut cur, &head, &mut raw)?;
+                    seen_moof = true;
+                }
+            }
+            b"mvex" => {
+                // 顶层 mvex 不是合法布局（应位于 moov 内）。
                 return Err(DecodeError::Unsupported);
             }
+            b"styp" => cur.skip_body(&head)?,
             _ => cur.skip_body(&head)?,
         }
         if head.end() >= end {
@@ -447,12 +494,40 @@ fn walk_file(src: &mut dyn AudioSource, want_tables: bool) -> Result<RawTrack, D
     if !seen_moov {
         return Err(DecodeError::InvalidData);
     }
-    // chunk 偏移必须落在 mdat 内（mdat 未读到时不校验，见 docs 口径）。
-    if let Some((start, stop)) = mdat {
-        for &off in &raw.chunks {
-            if off < start || off >= stop {
-                return Err(DecodeError::InvalidData);
-            }
+    if raw.fragmented && want_tables {
+        if !seekable || !seen_moof {
+            return Err(DecodeError::Unsupported);
+        }
+        raw.sample_count =
+            u32::try_from(raw.sizes.len()).map_err(|_| DecodeError::LimitExceeded)?;
+        if raw.sample_count == 0 {
+            return Err(DecodeError::InvalidData);
+        }
+    }
+    // chunk 起点及其样本总长必须落在同一个 mdat 内（09 C-56 第 5 项）。
+    let mut sample_idx = 0usize;
+    for (ci, &off) in raw.chunks.iter().enumerate() {
+        let chunk_no = u32::try_from(ci + 1).map_err(|_| DecodeError::LimitExceeded)?;
+        let spc = raw
+            .stsc
+            .iter()
+            .rev()
+            .find(|&&(first, _)| first <= chunk_no)
+            .map(|&(_, spc)| spc)
+            .unwrap_or(0);
+        let Some(&(_, stop)) = mdats.iter().find(|&&(s, e)| off >= s && off < e) else {
+            return Err(DecodeError::InvalidData);
+        };
+        let mut end = off;
+        for _ in 0..spc {
+            let size = *raw.sizes.get(sample_idx).ok_or(DecodeError::InvalidData)?;
+            end = end
+                .checked_add(u64::from(size))
+                .ok_or(DecodeError::InvalidData)?;
+            sample_idx += 1;
+        }
+        if end > stop {
+            return Err(DecodeError::InvalidData);
         }
     }
     Ok(raw)
@@ -468,7 +543,7 @@ fn check_brand(body: &[u8]) -> Result<(), DecodeError> {
     }
 }
 
-/// `moov`：`mvhd`（跳过）、`mvex`（拒）、`trak`（找 `soun` 轨）。
+/// `moov`：`mvhd`（跳过）、`mvex`（09 C-56 默认值）、`trak`（找 `soun` 轨）。
 fn parse_moov(
     cur: &mut Cursor<'_>,
     head: &BoxHead,
@@ -477,6 +552,8 @@ fn parse_moov(
 ) -> Result<(), DecodeError> {
     let found = core::cell::Cell::new(false);
     let mut track = RawTrack::default();
+    let mut has_mvex = false;
+    let mut trex: Vec<TrexDefaults> = Vec::new();
     for_each_child(cur, head, |cur, child| match &child.typ {
         b"trak" => {
             let mut one = RawTrack::default();
@@ -487,14 +564,63 @@ fn parse_moov(
             }
             Ok(())
         }
-        b"mvex" => Err(DecodeError::Unsupported),
+        b"mvex" => {
+            has_mvex = true;
+            parse_mvex(cur, &child, &mut trex)
+        }
         _ => cur.skip_body(&child),
     })?;
     if !found.get() {
         return Err(DecodeError::Unsupported);
     }
+    if has_mvex {
+        track.fragmented = true;
+        if want_tables {
+            let t = trex
+                .iter()
+                .copied()
+                .find(|t| t.track_id == track.track_id)
+                .ok_or(DecodeError::Unsupported)?;
+            // fMP4 的初始化 moov 里不应已有样本表；混排视为不支持。
+            if track.sample_count != 0
+                || !track.sizes.is_empty()
+                || !track.stts.is_empty()
+                || !track.stsc.is_empty()
+                || !track.chunks.is_empty()
+            {
+                return Err(DecodeError::Unsupported);
+            }
+            track.trex = Some(t);
+        }
+    }
     *raw = track;
     Ok(())
+}
+
+/// `mvex`：读 `trex` 默认值（只用于 09 C-56 的 fMP4）。
+fn parse_mvex(
+    cur: &mut Cursor<'_>,
+    head: &BoxHead,
+    out: &mut Vec<TrexDefaults>,
+) -> Result<(), DecodeError> {
+    for_each_child(cur, head, |cur, child| match &child.typ {
+        b"trex" => {
+            let body = cur.read_body(&child, 32)?;
+            if body.len() < 24 {
+                return Err(DecodeError::InvalidData);
+            }
+            if out.len() >= MAX_TREX {
+                return Err(DecodeError::LimitExceeded);
+            }
+            out.push(TrexDefaults {
+                track_id: be_u32(&body, 4)?,
+                duration: be_u32(&body, 12)?,
+                size: be_u32(&body, 16)?,
+            });
+            Ok(())
+        }
+        _ => cur.skip_body(&child),
+    })
 }
 
 /// `trak`：`edts/elst`（priming）、`mdia`。
@@ -505,6 +631,11 @@ fn parse_trak(
     want_tables: bool,
 ) -> Result<(), DecodeError> {
     for_each_child(cur, head, |cur, child| match &child.typ {
+        b"tkhd" => {
+            let body = cur.read_body(&child, MAX_LEAF)?;
+            raw.track_id = parse_tkhd(&body)?;
+            Ok(())
+        }
         b"edts" => for_each_child(cur, &child, |cur, inner| match &inner.typ {
             b"elst" => {
                 let body = cur.read_body(&inner, MAX_LEAF)?;
@@ -615,6 +746,256 @@ fn parse_elst(body: &[u8]) -> Result<i64, DecodeError> {
     };
     // 负数表示空编辑（只延时，不含媒体数据）；本库不裁。
     Ok(media_time.max(0))
+}
+
+/// `moof`：仅接受匹配当前音轨的单个 `traf`；其余 `traf` 按 C-56 拒绝。
+fn parse_moof(cur: &mut Cursor<'_>, head: &BoxHead, raw: &mut RawTrack) -> Result<(), DecodeError> {
+    let mut matched = false;
+    for_each_child(cur, head, |cur, child| match &child.typ {
+        b"traf" => {
+            if matched {
+                return Err(DecodeError::InvalidData);
+            }
+            parse_traf(cur, &child, raw, head.start)?;
+            matched = true;
+            Ok(())
+        }
+        _ => cur.skip_body(&child),
+    })?;
+    if !matched {
+        return Err(DecodeError::Unsupported);
+    }
+    Ok(())
+}
+
+/// `traf`：`tfhd`/`tfdt`/`trun`；多个 `trun` 各当作一个 chunk 写入 `RawTrack`。
+fn parse_traf(
+    cur: &mut Cursor<'_>,
+    head: &BoxHead,
+    raw: &mut RawTrack,
+    moof_start: u64,
+) -> Result<(), DecodeError> {
+    let mut tfhd: Option<Tfhd> = None;
+    let mut tfdt: Option<(u64, u64)> = None;
+    let mut data_cursor: Option<u64> = None;
+    for_each_child(cur, head, |cur, child| match &child.typ {
+        b"tfhd" => {
+            if tfhd.is_some() {
+                return Err(DecodeError::InvalidData);
+            }
+            let body = cur.read_body(&child, 64)?;
+            let h = parse_tfhd(&body)?;
+            if h.track_id != raw.track_id {
+                return Err(DecodeError::Unsupported);
+            }
+            tfhd = Some(h);
+            Ok(())
+        }
+        b"tfdt" => {
+            if tfdt.is_some() {
+                return Err(DecodeError::InvalidData);
+            }
+            let body = cur.read_body(&child, 32)?;
+            let t = parse_tfdt(&body)?;
+            if let Some((last_t, last_units)) = raw.tfdt_last {
+                let delta = raw
+                    .frag_units
+                    .checked_sub(last_units)
+                    .ok_or(DecodeError::InvalidData)?;
+                let expected = last_t.checked_add(delta).ok_or(DecodeError::InvalidData)?;
+                if t != expected {
+                    return Err(DecodeError::InvalidData);
+                }
+            }
+            tfdt = Some((t, raw.frag_units));
+            Ok(())
+        }
+        b"trun" => {
+            let h = tfhd.as_ref().ok_or(DecodeError::InvalidData)?;
+            let trex = raw.trex.ok_or(DecodeError::Unsupported)?;
+            parse_trun(cur, h, &trex, raw, moof_start, &mut data_cursor)
+        }
+        _ => cur.skip_body(&child),
+    })?;
+    if let Some((t, units)) = tfdt {
+        raw.tfdt_last = Some((t, units));
+    }
+    Ok(())
+}
+
+/// `tfhd` 定长字段。
+fn parse_tfhd(body: &[u8]) -> Result<Tfhd, DecodeError> {
+    let flags = be_u32(body, 0)? & 0x00FF_FFFF;
+    let track_id = be_u32(body, 4)?;
+    let mut at = 8usize;
+    let mut out = Tfhd {
+        track_id,
+        base_data_offset: None,
+        default_duration: None,
+        default_size: None,
+    };
+    if flags & 0x1 != 0 {
+        out.base_data_offset = Some(be_u64(body, at)?);
+        at += 8;
+    }
+    if flags & 0x2 != 0 {
+        let _ = be_u32(body, at)?;
+        at += 4;
+    }
+    if flags & 0x8 != 0 {
+        out.default_duration = Some(be_u32(body, at)?);
+        at += 4;
+    }
+    if flags & 0x10 != 0 {
+        out.default_size = Some(be_u32(body, at)?);
+        at += 4;
+    }
+    if flags & 0x20 != 0 {
+        let _ = be_u32(body, at)?;
+    }
+    Ok(out)
+}
+
+/// `tfdt`（v0/v1）。
+fn parse_tfdt(body: &[u8]) -> Result<u64, DecodeError> {
+    match body.first().copied().ok_or(DecodeError::InvalidData)? {
+        0 => Ok(u64::from(be_u32(body, 4)?)),
+        1 => be_u64(body, 4),
+        _ => Err(DecodeError::InvalidData),
+    }
+}
+
+/// `trun`：流式读样本字段（不整段分配），追加 `sizes`/`stts`/`chunks`/`stsc`。
+fn parse_trun(
+    cur: &mut Cursor<'_>,
+    tfhd: &Tfhd,
+    trex: &TrexDefaults,
+    raw: &mut RawTrack,
+    moof_start: u64,
+    data_cursor: &mut Option<u64>,
+) -> Result<(), DecodeError> {
+    let mut hdr = [0u8; 8];
+    cur.read_bytes(&mut hdr)?;
+    let version = hdr[0];
+    if version > 1 {
+        return Err(DecodeError::InvalidData);
+    }
+    let flags = be_u32(&hdr, 0)? & 0x00FF_FFFF;
+    let count = be_u32(&hdr, 4)?;
+    if count == 0 {
+        return Err(DecodeError::InvalidData);
+    }
+    let count_usize = usize::try_from(count).map_err(|_| DecodeError::LimitExceeded)?;
+    if count_usize > MAX_SAMPLES as usize
+        || raw.sizes.len().saturating_add(count_usize) > MAX_SAMPLES as usize
+    {
+        return Err(DecodeError::LimitExceeded);
+    }
+    let mut data_offset: Option<i64> = None;
+    if flags & 0x1 != 0 {
+        let mut b = [0u8; 4];
+        cur.read_bytes(&mut b)?;
+        data_offset = Some(i64::from(be_i32(&b, 0)?));
+    }
+    if flags & 0x4 != 0 {
+        let mut b = [0u8; 4];
+        cur.read_bytes(&mut b)?;
+    }
+    let default_duration = tfhd
+        .default_duration
+        .filter(|&d| d != 0)
+        .or(if trex.duration != 0 {
+            Some(trex.duration)
+        } else {
+            None
+        });
+    let default_size = tfhd.default_size.filter(|&s| s != 0).or(if trex.size != 0 {
+        Some(trex.size)
+    } else {
+        None
+    });
+    let base = tfhd.base_data_offset.unwrap_or(moof_start);
+    let start = match data_offset {
+        Some(off) => {
+            let v = i128::from(base) + i128::from(off);
+            if v < 0 || v > i128::from(u64::MAX) {
+                return Err(DecodeError::InvalidData);
+            }
+            u64::try_from(v).map_err(|_| DecodeError::InvalidData)?
+        }
+        // 首 trun 必须给 data_offset；后续 trun 可顺序衔接（09 C-56）。
+        None => (*data_cursor).ok_or(DecodeError::Unsupported)?,
+    };
+    let chunk_no = u32::try_from(raw.chunks.len().saturating_add(1))
+        .map_err(|_| DecodeError::LimitExceeded)?;
+    raw.chunks.push(start);
+    raw.stsc.push((chunk_no, count));
+    let mut end = start;
+    let mut added_units = 0u64;
+    for _ in 0..count {
+        let duration = if flags & 0x100 != 0 {
+            read_u32(cur)?
+        } else {
+            default_duration.ok_or(DecodeError::InvalidData)?
+        };
+        let size = if flags & 0x200 != 0 {
+            read_u32(cur)?
+        } else {
+            default_size.ok_or(DecodeError::InvalidData)?
+        };
+        if flags & 0x400 != 0 {
+            let _ = read_u32(cur)?;
+        }
+        if flags & 0x800 != 0 {
+            let _ = read_u32(cur)?;
+        }
+        push_stts(raw, duration)?;
+        raw.sizes.push(size);
+        end = end
+            .checked_add(u64::from(size))
+            .ok_or(DecodeError::LimitExceeded)?;
+        added_units = added_units
+            .checked_add(u64::from(duration))
+            .ok_or(DecodeError::LimitExceeded)?;
+    }
+    raw.frag_units = raw
+        .frag_units
+        .checked_add(added_units)
+        .ok_or(DecodeError::LimitExceeded)?;
+    *data_cursor = Some(end);
+    Ok(())
+}
+
+/// 从游标读 4 字节大端 `u32`。
+fn read_u32(cur: &mut Cursor<'_>) -> Result<u32, DecodeError> {
+    let mut b = [0u8; 4];
+    cur.read_bytes(&mut b)?;
+    be_u32(&b, 0)
+}
+
+/// 追加 `stts` 段；相邻相同 delta 合并，避免每样本一项。
+fn push_stts(raw: &mut RawTrack, delta: u32) -> Result<(), DecodeError> {
+    if let Some(last) = raw.stts.last_mut() {
+        if last.1 == delta {
+            last.0 = last.0.checked_add(1).ok_or(DecodeError::InvalidData)?;
+            return Ok(());
+        }
+    }
+    if raw.stts.len() >= MAX_ENTRIES as usize {
+        return Err(DecodeError::LimitExceeded);
+    }
+    raw.stts.push((1, delta));
+    Ok(())
+}
+
+/// `tkhd` 的 `track_ID`（fMP4 用它匹配 `trex` 与 `tfhd`）。
+fn parse_tkhd(body: &[u8]) -> Result<u32, DecodeError> {
+    let version = body.first().copied().ok_or(DecodeError::InvalidData)?;
+    match version {
+        0 => be_u32(body, 12),
+        1 => be_u32(body, 20),
+        _ => Err(DecodeError::InvalidData),
+    }
 }
 
 /// `mdhd` 的 `timescale`。

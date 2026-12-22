@@ -49,4 +49,25 @@ for pair in "a.m4a s16le 16" "c.m4a s24le 24"; do
     echo "ok  $name（$bits bit，$(wc -c < "$tmp/$name.our.pcm") B，与 ffmpeg 逐字节相同）"
 done
 
-echo "结果：C-50 第 4 项口径通过"
+echo "④ C-56 fMP4 AAC 单/多/DASH 对拍（ffmpeg 为参考）"
+ffmpeg -nostdin -v error -y -i "$DATA/frag_aac.mp4" -f s32le "$tmp/frag_aac.ffm.s32"
+for name in frag_aac frag_aac_multi frag_aac_dash; do
+    "$dump" "$DATA/$name.mp4" > "$tmp/$name.our.s32" 2>/dev/null
+    python3 tools/mp4ref/snr.py "$tmp/$name.our.s32" "$tmp/frag_aac.ffm.s32" \
+        --channels 2 --offset 0 --min-snr 120 --max-diff 1e-6
+done
+
+echo "⑤ C-56 fMP4 ALAC 无损逐字节"
+ffmpeg -nostdin -v error -y -i "$DATA/frag_alac.mp4" -f s16le "$tmp/frag_alac.ffm.pcm"
+"$dump" "$DATA/frag_alac.mp4" > "$tmp/frag_alac.our.pcm" 2>/dev/null
+if ! cmp -s "$tmp/frag_alac.our.pcm" "$tmp/frag_alac.ffm.pcm"; then
+    echo "FAIL frag_alac：与 ffmpeg 解码不逐字节相同"
+    exit 1
+fi
+if ! cmp -s "$tmp/frag_alac.our.pcm" "$DATA/a.s16le"; then
+    echo "FAIL frag_alac：与 C-50 a.s16le 不逐字节相同"
+    exit 1
+fi
+echo "ok  frag_alac（16 bit，$(wc -c < "$tmp/frag_alac.our.pcm") B，与 ffmpeg 及 C-50 参考逐字节相同）"
+
+echo "结果：C-50 第 4 项 + C-56 口径通过"

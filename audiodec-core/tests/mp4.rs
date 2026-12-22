@@ -21,6 +21,13 @@ const C_M4A: &[u8] = include_bytes!("data/mp4/c.m4a");
 const D_M4A: &[u8] = include_bytes!("data/mp4/d.m4a");
 /// HE-AAC（隐式 SBR）真实产物。
 const HE_MP4: &[u8] = include_bytes!("data/mp4/he.mp4");
+/// C-56 fMP4 夹具（ffmpeg 4.4.2，tone 440/44.1k/2ch/2s）。
+const FRAG_AAC: &[u8] = include_bytes!("data/mp4/frag_aac.mp4");
+const FRAG_AAC_MULTI: &[u8] = include_bytes!("data/mp4/frag_aac_multi.mp4");
+const FRAG_AAC_DASH: &[u8] = include_bytes!("data/mp4/frag_aac_dash.mp4");
+const FRAG_ALAC: &[u8] = include_bytes!("data/mp4/frag_alac.mp4");
+/// C-50 的 ALAC 逐字节参考 PCM（同源 tone 440；frag_alac 解出必须相同）。
+const A_S16LE: &[u8] = include_bytes!("data/mp4/a.s16le");
 
 // ---------- MP4 拼装 ----------
 
@@ -454,7 +461,7 @@ fn mp4_stsc_sample_count_mismatch_is_invalid_data() {
 }
 
 #[test]
-fn mp4_fragmented_rejected() {
+fn mp4_moof_without_mvex_rejected() {
     let mut spec = Spec {
         sizes: vec![10, 10],
         chunks: vec![2],
@@ -785,7 +792,7 @@ fn probe_mp4_on_stream_uses_peek_window() {
 }
 
 #[test]
-fn probe_rejects_unknown_brand_and_fragmented() {
+fn probe_rejects_unknown_brand_and_accepts_fragmented_init() {
     let mut file = build_mp4(&Spec {
         sizes: vec![10, 10],
         chunks: vec![2],
@@ -796,16 +803,203 @@ fn probe_rejects_unknown_brand_and_fragmented() {
     let mut src = bytes(&file);
     assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
 
-    let mut spec = Spec {
-        sizes: vec![10, 10],
-        chunks: vec![2],
-        stts: vec![(2, 1024)],
-        ..Spec::default()
+    let mut src = bytes(FRAG_AAC);
+    assert_eq!(probe(&mut src), Ok(Format::Mp4));
+    let mut src = bytes(FRAG_ALAC);
+    assert_eq!(probe(&mut src), Ok(Format::Alac));
+}
+
+#[test]
+fn frag_mp4_aac_single_multi_dash_tables_and_pcm() {
+    for (data, first_phys) in [
+        (FRAG_AAC, 1_541u64),
+        (FRAG_AAC_MULTI, 925u64),
+        (FRAG_AAC_DASH, 1_593u64),
+    ] {
+        let mut src = bytes(data);
+        assert_eq!(probe(&mut src), Ok(Format::Mp4));
+        let mut src = bytes(data);
+        let track = parse(&mut src).expect("fMP4 AAC 必须能解析");
+        assert_eq!(track.sample_count(), 88);
+        assert_eq!(track.total_frames(), 89_224);
+        assert_eq!(track.priming_frames(), 0);
+        assert_eq!(track.timescale(), 44_100);
+        assert_eq!(track.sample_loc(0).unwrap().phys, first_phys);
+    }
+    // 多 fragment：第 22 个样本起于第二个 moof 的 trun data（7846 + 196）。
+    let mut src = bytes(FRAG_AAC_MULTI);
+    let track = parse(&mut src).expect("多 fragment 必须能解析");
+    assert_eq!(track.sample_loc(22).unwrap().phys, 8_042);
+
+    let decode = |data: &[u8]| -> Vec<i32> {
+        let mut dec = Mp4AacDecoder::new();
+        dec.open(Box::new(bytes(data))).expect("fMP4 AAC 打开失败");
+        assert_eq!(dec.get_total_frames(), Some(89_224));
+        let mut out = Vec::new();
+        let mut buf = [0i32; 8 * 1024];
+        loop {
+            let n = dec.read_i32(&mut buf).expect("fMP4 AAC 解码失败");
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
     };
-    spec.extra.push(bx(b"moof", &[0u8; 8]));
-    let file = build_mp4(&spec);
-    let mut src = bytes(&file);
-    assert_eq!(probe(&mut src), Err(DecodeError::Unsupported));
+    let single = decode(FRAG_AAC);
+    let multi = decode(FRAG_AAC_MULTI);
+    let dash = decode(FRAG_AAC_DASH);
+    assert_eq!(single.len(), 89_224 * 2);
+    assert_eq!(single, multi, "多 fragment 与单 fragment 必须逐样本相同");
+    assert_eq!(single, dash, "跳过 sidx 后必须与单 fragment 逐样本相同");
+    assert!(single.iter().any(|&x| x != 0));
+}
+
+#[test]
+fn frag_mp4_multi_seek_matches_sequential() {
+    let read_all = |dec: &mut Mp4AacDecoder| -> Vec<i32> {
+        let mut out = Vec::new();
+        let mut buf = [0i32; 8 * 1024];
+        loop {
+            let n = dec.read_i32(&mut buf).expect("fMP4 AAC 解码失败");
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    };
+    let mut seq_dec = Mp4AacDecoder::new();
+    seq_dec
+        .open(Box::new(bytes(FRAG_AAC_MULTI)))
+        .expect("fMP4 AAC 打开失败");
+    let seq = read_all(&mut seq_dec);
+    let mut dec = Mp4AacDecoder::new();
+    dec.open(Box::new(bytes(FRAG_AAC_MULTI)))
+        .expect("fMP4 AAC 打开失败");
+    for target in [0u64, 1, 1_024, 22_528, 45_056, 67_584, 89_100, 89_224] {
+        assert_eq!(dec.seek(target), Ok(target), "seek({target}) 落点漂移");
+        let got = read_all(&mut dec);
+        let want = seq
+            .get(target as usize * 2..)
+            .expect("顺序解码必须有对应尾部");
+        assert_eq!(got.len(), want.len(), "seek({target}) 之后长度不一致");
+        for (i, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+            let d = (i64::from(a) - i64::from(b)).abs();
+            assert!(
+                d <= 21_475,
+                "seek({target}) 第 {i} 个样本差 {d}，超出 09 PCM 判据"
+            );
+        }
+    }
+}
+
+#[test]
+fn frag_mp4_alac_is_byte_exact_to_c50_reference() {
+    let mut src = bytes(FRAG_ALAC);
+    assert_eq!(probe(&mut src), Ok(Format::Alac));
+    let mut src = bytes(FRAG_ALAC);
+    let track = parse(&mut src).expect("fMP4 ALAC 必须能解析");
+    assert_eq!(track.sample_count(), 22);
+    assert_eq!(track.total_frames(), 88_200);
+    assert_eq!(track.priming_frames(), 0);
+    assert_eq!(track.sample_loc(0).unwrap().phys, 995);
+    assert_eq!(track.stream_len(), 34_151);
+
+    let mut dec = audiodec_core::AlacDecoder::new();
+    dec.open(Box::new(bytes(FRAG_ALAC)))
+        .expect("fMP4 ALAC 打开失败");
+    let mut pcm = Vec::with_capacity(A_S16LE.len());
+    let mut buf = [0i16; 8 * 1024];
+    loop {
+        let n = dec.read_i16(&mut buf).expect("fMP4 ALAC 解码失败");
+        if n == 0 {
+            break;
+        }
+        for &v in &buf[..n] {
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    assert_eq!(
+        pcm.as_slice(),
+        A_S16LE,
+        "fMP4 ALAC 必须与 C-50 参考逐字节相同"
+    );
+}
+
+#[test]
+fn frag_mp4_requires_seekable_source_but_probe_works() {
+    let mut src = NoSeek {
+        inner: bytes(FRAG_AAC),
+    };
+    assert_eq!(parse(&mut src).err(), Some(DecodeError::Unsupported));
+
+    // 流式源（不可 seek、可 peek）：probe 只读 moov/stsd，不依赖分片索引。
+    struct StreamWithPeek {
+        inner: BytesSource,
+    }
+    impl AudioSource for StreamWithPeek {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+            self.inner.read(buf)
+        }
+        fn seek(&mut self, _pos: SeekFrom) -> Result<u64, SourceError> {
+            Err(SourceError::Unsupported)
+        }
+        fn position(&self) -> u64 {
+            self.inner.position()
+        }
+        fn len_hint(&self) -> Option<u64> {
+            None
+        }
+        fn is_seekable(&self) -> bool {
+            false
+        }
+        fn peek(&mut self, buf: &mut [u8]) -> Result<usize, SourceError> {
+            self.inner.peek(buf)
+        }
+    }
+    let mut src = StreamWithPeek {
+        inner: bytes(FRAG_AAC),
+    };
+    assert_eq!(probe(&mut src), Ok(Format::Mp4));
+    let mut src = StreamWithPeek {
+        inner: bytes(FRAG_ALAC),
+    };
+    assert_eq!(probe(&mut src), Ok(Format::Alac));
+}
+
+fn patch_tfdt(data: &[u8], index: usize, value: u64) -> Vec<u8> {
+    let pat = b"\x00\x00\x00\x14tfdt\x01\x00\x00\x00";
+    let mut out = data.to_vec();
+    let mut at = 0usize;
+    for i in 0..=index {
+        let rel = out[at..]
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .expect("夹具必须带指定个数的 tfdt");
+        at += rel;
+        if i == index {
+            let field = at + pat.len();
+            out[field..field + 8].copy_from_slice(&value.to_be_bytes());
+            return out;
+        }
+        at += pat.len();
+    }
+    unreachable!()
+}
+
+#[test]
+fn frag_mp4_tfdt_accepts_absolute_baseline_but_rejects_gap_or_overlap() {
+    // 首片 tfdt 只作基线：合法非 0 起始偏移不当作损坏；后续必须连续。
+    let mut shifted = FRAG_AAC_MULTI.to_vec();
+    for (idx, base) in [0u64, 22_528, 45_056, 67_584].into_iter().enumerate() {
+        shifted = patch_tfdt(&shifted, idx, 1_000 + base);
+    }
+    let mut src = bytes(&shifted);
+    parse(&mut src).expect("首片非 0、后续连续的 tfdt 必须接受");
+
+    // 第二片 tfdt 与累计样本时长差 1：重叠/间隙 → InvalidData。
+    let bad = patch_tfdt(FRAG_AAC_MULTI, 1, 22_529);
+    let mut src = bytes(&bad);
+    assert_eq!(parse(&mut src).err(), Some(DecodeError::InvalidData));
 }
 
 #[test]

@@ -27,6 +27,8 @@ pub(crate) type FourCC = [u8; 4];
 pub(crate) struct BoxHead {
     /// 盒类型。
     pub(crate) typ: FourCC,
+    /// 盒起点（含盒头）。
+    pub(crate) start: u64,
     /// 盒体起点（盒头之后）。
     pub(crate) body_start: u64,
     /// 盒体长度（不含盒头）。
@@ -80,6 +82,7 @@ impl<'a> Cursor<'a> {
             // 不足一个盒头的尾巴：结构不自洽。
             return Err(DecodeError::InvalidData);
         }
+        let box_start = self.pos;
         let mut head = [0u8; 8];
         self.read_array(&mut head)?;
         let [a, b, c, d, e, f, g, h] = head;
@@ -114,9 +117,15 @@ impl<'a> Cursor<'a> {
         }
         Ok(Some(BoxHead {
             typ,
+            start: box_start,
             body_start,
             body_len,
         }))
+    }
+
+    /// 顺序读入固定长度字节（供流式解析大叶子盒，不整段分配）。
+    pub(crate) fn read_bytes(&mut self, buf: &mut [u8]) -> Result<(), DecodeError> {
+        self.read_array(buf)
     }
 
     /// 整段读入盒体（含上限检查）。
